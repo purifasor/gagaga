@@ -1,23 +1,20 @@
-import { v3, add, sub, scl, nrm, len, ident, trans, rotY, rotX, rotZ, mul, m4, lookAt } from "./math.js";
-import { Renderer, boxGeom, sphereGeom, cylGeom, mergeG, offsetG, meshFrom } from "./engine.js";
-import * as T from "./textures.js";
 
 const canvas=document.getElementById("gl");
 const R=new Renderer(canvas);
 const gl=R.gl;
 
 const tex={
-  brick:R.canvasTex(T.brick()),
-  road:R.canvasTex(T.asphalt()),
-  conc:R.canvasTex(T.concrete()),
-  plas:R.canvasTex(T.plaster()),
-  wood:R.canvasTex(T.wood()),
-  metal:R.canvasTex(T.metal()),
-  skin:R.canvasTex(T.skin()),
-  chad:R.canvasTex(T.chador()),
-  flag:R.canvasTex(T.flagIR()),
-  glass:R.canvasTex(T.glass()),
-  leaf:R.canvasTex(T.foliage()),
+  brick:R.canvasTex(brick()),
+  road:R.canvasTex(asphalt()),
+  conc:R.canvasTex(concrete()),
+  plas:R.canvasTex(plaster()),
+  wood:R.canvasTex(wood()),
+  metal:R.canvasTex(metal()),
+  skin:R.canvasTex(skin()),
+  chad:R.canvasTex(chador()),
+  flag:R.canvasTex(flagIR()),
+  glass:R.canvasTex(glass()),
+  leaf:R.canvasTex(foliage()),
 };
 
 const solids=[]; // {mesh, aabb}
@@ -222,8 +219,8 @@ function addDecal(x,y,z, nx,ny,nz, blood){
 
 // PLAYER
 const P={
-  x: nest.x, y: nestY+1.65, z: nest.z+1.2,
-  vx:0,vy:0,vz:0, yaw:0.05, pitch:-0.28,
+  x: nest.x, y: nestY+1.65, z: nest.z,
+  vx:0,vy:0,vz:0, yaw: Math.PI/2, pitch:-0.32,
   onGround:true, aiming:false, ammo:5, mag:5, reserve:25,
   reloading:false, relT:0, recoil:0, score:0, jump:false
 };

@@ -1,4 +1,3 @@
-import { ident, mul, persp, lookAt, m4, v3 } from "./math.js";
 
 const VS=`attribute vec3 aP;attribute vec3 aN;attribute vec3 aC;attribute vec2 aU;
 uniform mat4 uMVP,uM;uniform mat3 uN;
@@ -31,7 +30,7 @@ function prog(gl){
   gl.linkProgram(p);return p;
 }
 
-export class Mesh {
+class Mesh {
   constructor(gl, pos, nrm, col, uv){
     this.gl=gl; this.n=pos.length/3;
     this.vp=gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER,this.vp); gl.bufferData(gl.ARRAY_BUFFER,pos,gl.STATIC_DRAW);
@@ -42,7 +41,7 @@ export class Mesh {
   }
 }
 
-export class Renderer {
+class Renderer {
   constructor(canvas){
     this.gl=canvas.getContext("webgl",{antialias:true,alpha:false});
     const gl=this.gl;
@@ -117,7 +116,7 @@ export class Renderer {
   }
 }
 
-export function boxGeom(sx,sy,sz, r,g,b, uScale=1){
+function boxGeom(sx,sy,sz, r,g,b, uScale=1){
   const hx=sx/2,hy=sy/2,hz=sz/2;
   const faces=[
     [[-hx,-hy,hz],[hx,-hy,hz],[hx,hy,hz],[-hx,hy,hz],[0,0,1]],
@@ -136,7 +135,7 @@ export function boxGeom(sx,sy,sz, r,g,b, uScale=1){
   return {p:new Float32Array(P),n:new Float32Array(N),c:new Float32Array(C),u:new Float32Array(U)};
 }
 
-export function sphereGeom(rad, seg, r,g,b){
+function sphereGeom(rad, seg, r,g,b){
   const P=[],N=[],C=[],U=[];
   function sph(i,j){
     const th=i/seg*Math.PI, ph=j/seg*Math.PI*2;
@@ -151,7 +150,7 @@ export function sphereGeom(rad, seg, r,g,b){
   return {p:new Float32Array(P),n:new Float32Array(N),c:new Float32Array(C),u:new Float32Array(U)};
 }
 
-export function cylGeom(r,h,seg, cr,cg,cb){
+function cylGeom(r,h,seg, cr,cg,cb){
   const P=[],N=[],C=[],U=[]; const hy=h/2;
   for(let i=0;i<seg;i++){
     const a=i/seg*Math.PI*2, b=(i+1)/seg*Math.PI*2;
@@ -165,7 +164,7 @@ export function cylGeom(r,h,seg, cr,cg,cb){
   return {p:new Float32Array(P),n:new Float32Array(N),c:new Float32Array(C),u:new Float32Array(U)};
 }
 
-export function mergeG(list){
+function mergeG(list){
   let np=0; for(const g of list) np+=g.p.length;
   const p=new Float32Array(np), n=new Float32Array(np), c=new Float32Array(np), u=new Float32Array(np/3*2);
   let i=0,iu=0;
@@ -176,13 +175,13 @@ export function mergeG(list){
   return {p,n,c,u};
 }
 
-export function offsetG(g,x,y,z){
+function offsetG(g,x,y,z){
   const p=new Float32Array(g.p);
   for(let i=0;i<p.length;i+=3){p[i]+=x;p[i+1]+=y;p[i+2]+=z;}
   return {p,n:g.n,c:g.c,u:g.u};
 }
 
-export function meshFrom(gl,g,tex){
+function meshFrom(gl,g,tex){
   const m=new Mesh(gl,g.p,g.n,g.c,g.u);
   if(tex){m.tex=tex;m.useTex=1;}
   return m;
