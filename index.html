@@ -1,0 +1,27 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>NEST — Overwatch</title>
+  <link rel="stylesheet" href="css/style.css" />
+</head>
+<body>
+  <canvas id="gl"></canvas>
+  <div id="hud">
+    <div id="cross"></div>
+    <div id="scope"><div id="reticle"><div class="h"></div><div class="v"></div></div></div>
+    <div id="minimap"></div>
+    <div id="ammo"><div class="n">5 / 25</div><div class="sub">AWM  ·  R reload</div></div>
+    <div id="score">SCORE  0</div>
+    <div id="hint">W A S D  ·  mouse  ·  RMB scope  ·  LMB fire  ·  SPACE jump</div>
+    <div id="wind">WIND  0 m/s</div>
+    <div id="dmg"></div>
+  </div>
+  <div id="lock"><div class="box">
+    <h1>NEST</h1>
+    <p>CLICK TO ENTER OVERWATCH</p>
+  </div></div>
+  <script type="module" src="js/game.js"></script>
+</body>
+</html>
