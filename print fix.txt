@@ -1,0 +1,308 @@
+
+#Requires -Version 5.1
+
+$ErrorActionPreference = "Continue"
+
+$PrinterName = "HP LaserJet P2014"
+$LogPath = "$env:USERPROFILE\Desktop\HP_Printer_Repair.log"
+
+function Write-Log {
+    param([string]$Message)
+
+    $Line = "[$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')] $Message"
+    Write-Host $Line -ForegroundColor Cyan
+    Add-Content -Path $LogPath -Value $Line
+}
+
+function Test-Admin {
+    $Identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    $Principal = New-Object Security.Principal.WindowsPrincipal($Identity)
+    return $Principal.IsInRole(
+        [Security.Principal.WindowsBuiltInRole]::Administrator
+    )
+}
+
+Clear-Host
+
+Write-Host "============================================" -ForegroundColor Cyan
+Write-Host "     HP LASERJET P2014 AUTO REPAIR" -ForegroundColor Cyan
+Write-Host "============================================" -ForegroundColor Cyan
+
+if (-not (Test-Admin)) {
+    Write-Host "Restarting with Administrator privileges..." -ForegroundColor Yellow
+
+    $Arguments = "-NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`""
+
+    Start-Process powershell.exe -Verb RunAs -ArgumentList $Arguments
+    exit
+}
+
+"HP LASERJET P2014 REPAIR LOG" | Set-Content $LogPath
+
+Write-Log "Starting printer repair."
+
+# 1. Check Windows printing services
+
+Write-Log "Checking Print Spooler..."
+
+try {
+    Set-Service -Name Spooler -StartupType Automatic
+
+    $Spooler = Get-Service Spooler
+
+    if ($Spooler.Status -ne "Running") {
+        Start-Service Spooler
+    }
+
+    Write-Log "Print Spooler is running."
+}
+catch {
+    Write-Log "Spooler error: $_"
+}
+
+# 2. Find printer
+
+Write-Log "Searching for HP LaserJet P2014..."
+
+$Printer = Get-Printer -ErrorAction SilentlyContinue |
+    Where-Object {
+        $_.Name -like "*HP*LaserJet*P2014*"
+    } |
+    Select-Object -First 1
+
+if (-not $Printer) {
+    Write-Log "Exact printer not found. Searching installed HP printers..."
+
+    Get-Printer -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -like "*HP*" } |
+        ForEach-Object {
+            Write-Log "Detected printer: $($_.Name)"
+        }
+
+    Write-Host "`nHP LaserJet P2014 was not found." -ForegroundColor Red
+    Write-Host "Check USB cable and printer installation."
+    Read-Host "Press Enter to exit"
+    exit
+}
+
+$ActualName = $Printer.Name
+
+Write-Log "Printer found: $ActualName"
+Write-Log "Current port: $($Printer.PortName)"
+Write-Log "Current driver: $($Printer.DriverName)"
+
+# 3. Check printer driver
+
+Write-Log "Checking printer driver..."
+
+$Driver = Get-PrinterDriver -Name $Printer.DriverName `
+    -ErrorAction SilentlyContinue
+
+if ($Driver) {
+    Write-Log "Printer driver exists: $($Driver.Name)"
+}
+else {
+    Write-Log "WARNING: Printer driver is missing."
+}
+
+# 4. Detect available printer ports
+
+Write-Log "Scanning printer ports..."
+
+$Ports = @(Get-PrinterPort -ErrorAction SilentlyContinue)
+
+foreach ($Port in $Ports) {
+    Write-Log "Port detected: $($Port.Name)"
+}
+
+$CurrentPort = $Printer.PortName
+
+$CurrentPortExists = $Ports |
+    Where-Object { $_.Name -eq $CurrentPort }
+
+$UsbPorts = @(
+    $Ports | Where-Object {
+        $_.Name -match '^(USB|DOT4)_\d+$'
+    }
+)
+
+# 5. Select a safe USB port if necessary
+
+if (
+    -not $CurrentPortExists -and
+    $UsbPorts.Count -eq 1
+) {
+    $SelectedPort = $UsbPorts[0].Name
+
+    Write-Log "Selecting detected USB port: $SelectedPort"
+
+    try {
+        Set-Printer -Name $ActualName -PortName $SelectedPort
+        Write-Log "Printer port updated."
+    }
+    catch {
+        Write-Log "Port configuration failed: $_"
+    }
+}
+elseif ($CurrentPortExists) {
+    Write-Log "Existing printer port is registered."
+}
+else {
+    Write-Log "No safe automatic USB port selection available."
+}
+
+# 6. Disable SNMP status monitoring for Standard TCP/IP port
+
+$Printer = Get-Printer -Name $ActualName
+
+$PortName = $Printer.PortName
+
+$TcpPort = Get-PrinterPort -Name $PortName `
+    -ErrorAction SilentlyContinue
+
+if ($TcpPort -and $TcpPort.PrinterHostAddress) {
+
+    Write-Log "TCP/IP port detected."
+
+    try {
+        Set-PrinterPort -Name $PortName -SNMP 0 `
+            -ErrorAction Stop
+
+        Write-Log "SNMP monitoring disabled for this TCP/IP port."
+    }
+    catch {
+        Write-Log "SNMP setting unchanged: $_"
+    }
+}
+
+# 7. Remove stuck jobs belonging to this printer
+
+Write-Log "Removing stuck print jobs..."
+
+try {
+    $Jobs = @(
+        Get-PrintJob -PrinterName $ActualName `
+            -ErrorAction SilentlyContinue
+    )
+
+    foreach ($Job in $Jobs) {
+        Write-Log "Removing job: $($Job.DocumentName)"
+
+        Remove-PrintJob -PrinterName $ActualName `
+            -ID $Job.ID -ErrorAction Continue
+    }
+
+    Write-Log "Print queue cleanup completed."
+}
+catch {
+    Write-Log "Queue cleanup error: $_"
+}
+
+# 8. Reset printer state
+
+Write-Log "Resetting printer state..."
+
+try {
+    $WmiPrinter = Get-CimInstance Win32_Printer |
+        Where-Object { $_.Name -eq $ActualName } |
+        Select-Object -First 1
+
+    if ($WmiPrinter) {
+
+        if ($WmiPrinter.Paused) {
+            Invoke-CimMethod -InputObject $WmiPrinter `
+                -MethodName Resume | Out-Null
+        }
+
+        $WmiPrinter.WorkOffline = $false
+        $WmiPrinter.Paused = $false
+
+        Set-CimInstance -InputObject $WmiPrinter | Out-Null
+
+        Write-Log "Offline and paused flags cleared."
+    }
+}
+catch {
+    Write-Log "Printer state repair error: $_"
+}
+
+# 9. Restart printing service
+
+Write-Log "Restarting Print Spooler..."
+
+try {
+    Restart-Service -Name Spooler -Force -ErrorAction Stop
+    Start-Sleep -Seconds 5
+
+    Write-Log "Print Spooler restarted successfully."
+}
+catch {
+    Write-Log "Spooler restart error: $_"
+}
+
+# 10. Refresh printer configuration
+
+Write-Log "Refreshing printer configuration..."
+
+try {
+    $Printer = Get-Printer -Name $ActualName
+
+    if ($Printer) {
+        Set-Printer -Name $ActualName `
+            -Comment "HP LaserJet P2014 - Repaired"
+
+        Write-Log "Printer configuration refreshed."
+    }
+}
+catch {
+    Write-Log "Configuration refresh error: $_"
+}
+
+# 11. Final state check
+
+Start-Sleep -Seconds 3
+
+$FinalPrinter = Get-Printer -Name $ActualName `
+    -ErrorAction SilentlyContinue
+
+$FinalWmi = Get-CimInstance Win32_Printer |
+    Where-Object { $_.Name -eq $ActualName } |
+    Select-Object -First 1
+
+Write-Host "`n============================================" -ForegroundColor Green
+Write-Host "             FINAL DIAGNOSTICS" -ForegroundColor Green
+Write-Host "============================================" -ForegroundColor Green
+
+if ($FinalPrinter) {
+    Write-Host "Printer       : $($FinalPrinter.Name)"
+    Write-Host "Port          : $($FinalPrinter.PortName)"
+    Write-Host "Driver        : $($FinalPrinter.DriverName)"
+    Write-Host "Printer Status: $($FinalPrinter.PrinterStatus)"
+    Write-Host "Work Offline  : $($FinalWmi.WorkOffline)"
+    Write-Host "Paused        : $($FinalWmi.Paused)"
+}
+
+# 12. Send Windows test page
+
+Write-Host "`nSending Windows test page..." -ForegroundColor Yellow
+
+try {
+    $TestResult = Start-Process -FilePath "rundll32.exe" `
+        -ArgumentList "printui.dll,PrintUIEntry /k /n `"$ActualName`"" `
+        -Wait -PassThru
+
+    Write-Log "Test page command submitted. Exit code: $($TestResult.ExitCode)"
+}
+catch {
+    Write-Log "Test page submission failed: $_"
+}
+
+Write-Log "Repair process completed."
+
+Write-Host "`n============================================" -ForegroundColor Green
+Write-Host "             REPAIR COMPLETED" -ForegroundColor Green
+Write-Host "============================================" -ForegroundColor Green
+
+Write-Host "Log file: $LogPath" -ForegroundColor Cyan
+
+Read-Host "`nPress Enter to exit"
