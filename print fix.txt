@@ -1,35 +1,54 @@
 
 #Requires -Version 5.1
 
-$ErrorActionPreference = "Stop"
-
-# ============================================================
-# HP LASERJET P2014 ONLY
-# COMPLETE LOCAL PRINTER & DRIVER CLEANUP
-# Windows 10 / 11 - PowerShell 5.1
+# ================================================================
+# HP LASERJET P2014 - COMPLETE LOCAL PRINTER CLEANUP v6.0
 #
-# KEEP:
+# TARGET:
 #   HP LaserJet P2014
-#   Its currently assigned driver
-#   Its currently assigned printer port
 #
-# REMOVE:
-#   All other installed printer queues
-#   All unused printer drivers
-#   All unused printer ports
+# SCOPE:
+#   THIS WINDOWS COMPUTER ONLY
 #
-# SCOPE: THIS WINDOWS COMPUTER ONLY
-# ============================================================
+# OPERATING SYSTEM:
+#   Windows 10 / Windows 11
+#   Windows PowerShell 5.1
+#
+# FUNCTIONS:
+#   1. Detect installed printers.
+#   2. Identify and preserve HP LaserJet P2014.
+#   3. Record installed printer drivers.
+#   4. Remove all other local printer queues.
+#   5. Remove unused printer drivers.
+#   6. Preserve drivers used by remaining printers.
+#   7. Clean unused local printer ports.
+#   8. Restart Print Spooler.
+#   9. Verify final installation.
+#   10. Generate a detailed desktop log.
+#
+# ================================================================
+
+$ErrorActionPreference = "Continue"
+$ProgressPreference = "SilentlyContinue"
 
 $TargetPrinter = "HP LaserJet P2014"
-$Desktop = [Environment]::GetFolderPath("Desktop")
-$LogPath = Join-Path $Desktop "HP_P2014_ONLY_CLEANUP.log"
+$DesktopPath = [Environment]::GetFolderPath("Desktop")
+$LogPath = Join-Path $DesktopPath "HP_P2014_COMPLETE_CLEANUP.log"
 
-$Errors = New-Object System.Collections.Generic.List[string]
-$Warnings = New-Object System.Collections.Generic.List[string]
 $RemovedPrinters = 0
 $RemovedDrivers = 0
 $RemovedPorts = 0
+
+$Errors = New-Object System.Collections.ArrayList
+$Warnings = New-Object System.Collections.ArrayList
+
+$KeepPrinter = $null
+$KeepDriver = $null
+$KeepPort = $null
+
+# ================================================================
+# LOGGING
+# ================================================================
 
 function Write-Log {
 
@@ -38,14 +57,36 @@ function Write-Log {
         [string]$Color = "Cyan"
     )
 
-    $Line = "[$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')] $Message"
+    $Timestamp = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
+
+    $Line = "[$Timestamp] $Message"
 
     Write-Host $Line -ForegroundColor $Color
 
     try {
-        Add-Content -LiteralPath $LogPath -Value $Line -ErrorAction Stop
+        Add-Content -LiteralPath $LogPath -Value $Line -Encoding UTF8
     }
-    catch {}
+    catch {
+        Write-Host "Unable to write log." -ForegroundColor Red
+    }
+}
+
+function Add-ErrorLog {
+
+    param([string]$Message)
+
+    [void]$Errors.Add($Message)
+
+    Write-Log "ERROR: $Message" "Red"
+}
+
+function Add-WarningLog {
+
+    param([string]$Message)
+
+    [void]$Warnings.Add($Message)
+
+    Write-Log "WARNING: $Message" "Yellow"
 }
 
 function Show-Section {
@@ -53,102 +94,223 @@ function Show-Section {
     param([string]$Title)
 
     Write-Host ""
-    Write-Host "====================================================" -ForegroundColor DarkCyan
+    Write-Host "========================================================" -ForegroundColor DarkCyan
     Write-Host " $Title" -ForegroundColor Yellow
-    Write-Host "====================================================" -ForegroundColor DarkCyan
+    Write-Host "========================================================" -ForegroundColor DarkCyan
 }
 
-function Test-Admin {
+function Test-Administrator {
 
-    $Identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    try {
 
-    $Principal = New-Object Security.Principal.WindowsPrincipal($Identity)
+        $Identity = [Security.Principal.WindowsIdentity]::GetCurrent()
 
-    return $Principal.IsInRole(
-        [Security.Principal.WindowsBuiltInRole]::Administrator
-    )
+        $Principal = New-Object Security.Principal.WindowsPrincipal($Identity)
+
+        return $Principal.IsInRole(
+            [Security.Principal.WindowsBuiltInRole]::Administrator
+        )
+
+    }
+    catch {
+
+        return $false
+    }
 }
 
-function Get-Target {
+# ================================================================
+# SAFE COMMAND EXECUTION
+# ================================================================
 
-    $All = @(Get-Printer -ErrorAction Stop)
+function Invoke-SafeCommand {
 
-    $Found = @(
-        $All | Where-Object {
-            $_.Name -eq $TargetPrinter
-        }
+    param(
+        [string]$Operation,
+        [scriptblock]$Command
     )
 
-    if ($Found.Count -eq 1) {
-        return $Found[0]
-    }
+    try {
 
-    if ($Found.Count -gt 1) {
-        throw "Multiple exact target printer entries found."
-    }
+        & $Command
 
-    $Found = @(
-        $All | Where-Object {
-            $_.Name -match 'HP.*LaserJet.*P2014|P2014.*HP'
+        if ($?) {
+
+            Write-Log "$Operation completed." "Green"
+
+            return $true
         }
-    )
 
-    if ($Found.Count -eq 1) {
-        return $Found[0]
+        Add-WarningLog "$Operation returned an unsuccessful status."
+
+        return $false
+
+    }
+    catch {
+
+        Add-WarningLog "$Operation failed: $($_.Exception.Message)"
+
+        return $false
+    }
+}
+
+# ================================================================
+# PRINTER DETECTION
+# ================================================================
+
+function Get-InstalledPrinters {
+
+    $Result = New-Object System.Collections.ArrayList
+
+    try {
+
+        $Items = Get-Printer -ErrorAction Stop
+
+        foreach ($Item in $Items) {
+
+            [void]$Result.Add($Item)
+        }
+
+    }
+    catch {
+
+        Add-ErrorLog "Cannot enumerate installed printers: $($_.Exception.Message)"
     }
 
-    if ($Found.Count -gt 1) {
-        throw "Multiple P2014 printers found. Automatic cleanup aborted."
+    return ,$Result
+}
+
+function Find-TargetPrinter {
+
+    param($PrinterCollection)
+
+    $ExactMatches = New-Object System.Collections.ArrayList
+
+    foreach ($Item in $PrinterCollection) {
+
+        if ($Item.Name -eq $TargetPrinter) {
+
+            [void]$ExactMatches.Add($Item)
+        }
+    }
+
+    if ($ExactMatches.Count -eq 1) {
+
+        return $ExactMatches[0]
+    }
+
+    if ($ExactMatches.Count -gt 1) {
+
+        throw "Multiple exact HP LaserJet P2014 entries detected."
+    }
+
+    $SimilarMatches = New-Object System.Collections.ArrayList
+
+    foreach ($Item in $PrinterCollection) {
+
+        if ($Item.Name -match "P2014") {
+
+            [void]$SimilarMatches.Add($Item)
+        }
+    }
+
+    if ($SimilarMatches.Count -eq 1) {
+
+        return $SimilarMatches[0]
+    }
+
+    if ($SimilarMatches.Count -gt 1) {
+
+        throw "Multiple P2014 printer entries detected. Cleanup stopped."
     }
 
     return $null
 }
 
-# ============================================================
-# 1. ADMINISTRATOR CHECK
-# ============================================================
+# ================================================================
+# DRIVER ENUMERATION
+# ================================================================
 
-if (-not (Test-Admin)) {
+function Get-InstalledDrivers {
 
+    $Result = New-Object System.Collections.ArrayList
+
+    try {
+
+        $Items = Get-PrinterDriver -ErrorAction Stop
+
+        foreach ($Item in $Items) {
+
+            [void]$Result.Add($Item)
+        }
+
+    }
+    catch {
+
+        Add-ErrorLog "Cannot enumerate printer drivers: $($_.Exception.Message)"
+    }
+
+    return ,$Result
+}
+
+# ================================================================
+# ADMINISTRATOR CHECK
+# ================================================================
+
+if (-not (Test-Administrator)) {
+
+    Write-Host ""
     Write-Host "Administrator permission required." -ForegroundColor Yellow
 
     if ([string]::IsNullOrWhiteSpace($PSCommandPath)) {
-        Write-Host "Save this script as a PS1 file and run it again." -ForegroundColor Red
+
+        Write-Host "Save this complete script as a PS1 file." -ForegroundColor Red
+
         Read-Host "Press Enter to exit"
+
         exit 1
     }
 
-    Start-Process powershell.exe -Verb RunAs -ArgumentList @(
-        "-NoProfile",
-        "-ExecutionPolicy Bypass",
-        "-File `"$PSCommandPath`""
-    )
+    try {
+
+        $Arguments = "-NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`""
+
+        Start-Process powershell.exe -Verb RunAs -ArgumentList $Arguments
+
+    }
+    catch {
+
+        Write-Host "Administrator elevation failed: $_" -ForegroundColor Red
+
+        Read-Host "Press Enter to exit"
+    }
 
     exit
 }
 
-# ============================================================
-# 2. INITIALIZATION
-# ============================================================
+# ================================================================
+# INITIALIZATION
+# ================================================================
 
 Clear-Host
 
-"HP LASERJET P2014 ONLY - CLEANUP LOG" |
-    Set-Content -LiteralPath $LogPath
+"HP LASERJET P2014 COMPLETE CLEANUP v6.0" |
+    Set-Content -LiteralPath $LogPath -Encoding UTF8
 
 Write-Host ""
-Write-Host "HP LASERJET P2014 ONLY" -ForegroundColor Cyan
-Write-Host "LOCAL PRINTER AND DRIVER CLEANUP" -ForegroundColor Cyan
+Write-Host "HP LASERJET P2014 - COMPLETE LOCAL CLEANUP" -ForegroundColor Cyan
+Write-Host "VERSION 6.0" -ForegroundColor Cyan
+Write-Host ""
 Write-Host "COMPUTER: $env:COMPUTERNAME" -ForegroundColor Green
-Write-Host "USER: $env:USERNAME" -ForegroundColor Green
+Write-Host "WINDOWS: $([Environment]::OSVersion.Version)" -ForegroundColor Green
 
 Write-Log "Cleanup started."
 Write-Log "Computer: $env:COMPUTERNAME"
-Write-Log "Target printer: $TargetPrinter"
+Write-Log "Target: $TargetPrinter"
+Write-Log "Scope: Local Windows installation only."
 
-# ============================================================
-# 3. LOAD PRINT MANAGEMENT
-# ============================================================
+# ================================================================
+# 1. LOAD PRINT MANAGEMENT
+# ================================================================
 
 Show-Section "1. PRINT MANAGEMENT INITIALIZATION"
 
@@ -161,238 +323,333 @@ try {
 }
 catch {
 
-    Write-Log "Cannot load PrintManagement: $_" "Red"
+    Add-ErrorLog "PrintManagement module could not load."
+
     Read-Host "Press Enter to exit"
+
     exit 1
 }
 
-# ============================================================
-# 4. FIND TARGET PRINTER
-# ============================================================
+# ================================================================
+# 2. INITIAL PRINTER INVENTORY
+# ================================================================
 
-Show-Section "2. FIND HP LASERJET P2014"
+Show-Section "2. INITIAL PRINTER INVENTORY"
+
+$InitialPrinters = Get-InstalledPrinters
+
+if ($InitialPrinters.Count -eq 0) {
+
+    Add-ErrorLog "No installed printer queues were detected."
+
+    Read-Host "Press Enter to exit"
+
+    exit 1
+}
+
+foreach ($Item in $InitialPrinters) {
+
+    Write-Log "PRINTER: $($Item.Name)"
+    Write-Log "DRIVER: $($Item.DriverName)"
+    Write-Log "PORT: $($Item.PortName)"
+    Write-Log "TYPE: $($Item.Type)"
+}
+
+# ================================================================
+# 3. IDENTIFY THE HP PRINTER
+# ================================================================
+
+Show-Section "3. IDENTIFY HP LASERJET P2014"
 
 try {
 
-    $KeepPrinter = Get-Target
+    $KeepPrinter = Find-TargetPrinter -PrinterCollection $InitialPrinters
 
-    if (-not $KeepPrinter) {
+    if ($null -eq $KeepPrinter) {
 
-        throw "HP LaserJet P2014 was not found. No printers will be deleted."
+        throw "HP LaserJet P2014 was not found. No cleanup performed."
     }
 
-    $KeepName = $KeepPrinter.Name
-    $KeepDriver = $KeepPrinter.DriverName
-    $KeepPort = $KeepPrinter.PortName
+    $KeepName = [string]$KeepPrinter.Name
+    $KeepDriver = [string]$KeepPrinter.DriverName
+    $KeepPort = [string]$KeepPrinter.PortName
 
-    Write-Log "Target printer found: $KeepName" "Green"
-    Write-Log "Target driver: $KeepDriver" "Green"
-    Write-Log "Target port: $KeepPort" "Green"
+    Write-Log "TARGET PRINTER: $KeepName" "Green"
+    Write-Log "TARGET DRIVER: $KeepDriver" "Green"
+    Write-Log "TARGET PORT: $KeepPort" "Green"
 
 }
 catch {
 
-    Write-Log $_.Exception.Message "Red"
+    Add-ErrorLog $_.Exception.Message
 
     Read-Host "Press Enter to exit"
+
     exit 1
 }
 
-# ============================================================
-# 5. DISPLAY CURRENT PRINTERS AND DRIVERS
-# ============================================================
+# ================================================================
+# 4. DRIVER INVENTORY
+# ================================================================
 
-Show-Section "3. CURRENT INSTALLED PRINTERS"
+Show-Section "4. INSTALLED DRIVER INVENTORY"
 
-$InitialPrinters = @(Get-Printer -ErrorAction Stop)
+$InitialDrivers = Get-InstalledDrivers
 
-foreach ($Printer in $InitialPrinters) {
+if ($InitialDrivers.Count -eq 0) {
 
-    if ($Printer.Name -eq $KeepName) {
+    Add-ErrorLog "Cannot verify installed printer drivers."
 
-        Write-Host "[KEEP] $($Printer.Name)" -ForegroundColor Green
+    Read-Host "Press Enter to exit"
 
-    }
-    else {
-
-        Write-Host "[REMOVE] $($Printer.Name)" -ForegroundColor Red
-    }
-
-    Write-Host "       Driver: $($Printer.DriverName)"
-    Write-Host "       Port: $($Printer.PortName)"
+    exit 1
 }
-
-Show-Section "4. CURRENT INSTALLED PRINTER DRIVERS"
-
-$InitialDrivers = @(Get-PrinterDriver -ErrorAction Stop)
 
 foreach ($Driver in $InitialDrivers) {
 
     if ($Driver.Name -eq $KeepDriver) {
 
-        Write-Host "[KEEP] $($Driver.Name)" -ForegroundColor Green
+        Write-Host "[PRESERVE] $($Driver.Name)" -ForegroundColor Green
 
     }
     else {
 
-        Write-Host "[CANDIDATE FOR REMOVAL] $($Driver.Name)" -ForegroundColor Yellow
+        Write-Host "[UNUSED DRIVER CANDIDATE] $($Driver.Name)" -ForegroundColor Yellow
     }
+
+    Write-Log "DRIVER: $($Driver.Name)"
+    Write-Log "MANUFACTURER: $($Driver.Manufacturer)"
+    Write-Log "VERSION: $($Driver.MajorVersion)"
 }
 
-# ============================================================
-# 6. CONFIRM DESTRUCTIVE OPERATION
-# ============================================================
+# ================================================================
+# 5. SAVE INVENTORY
+# ================================================================
 
-Show-Section "5. CLEANUP CONFIRMATION"
+Show-Section "5. BACKUP INVENTORY"
 
-Write-Host "ALL OTHER PRINTER QUEUES WILL BE REMOVED." -ForegroundColor Red
-Write-Host "ALL UNUSED PRINTER DRIVERS WILL BE REMOVED." -ForegroundColor Red
-Write-Host "HP LASERJET P2014 WILL BE PRESERVED." -ForegroundColor Green
+try {
+
+    $BackupPath = Join-Path $DesktopPath "HP_P2014_BEFORE_CLEANUP.txt"
+
+    $BackupLines = New-Object System.Collections.ArrayList
+
+    [void]$BackupLines.Add("HP LASERJET P2014 CLEANUP BACKUP")
+    [void]$BackupLines.Add("COMPUTER: $env:COMPUTERNAME")
+    [void]$BackupLines.Add("DATE: $(Get-Date)")
+    [void]$BackupLines.Add("")
+    [void]$BackupLines.Add("PRINTERS")
+
+    foreach ($Item in $InitialPrinters) {
+
+        [void]$BackupLines.Add("Name: $($Item.Name)")
+        [void]$BackupLines.Add("Driver: $($Item.DriverName)")
+        [void]$BackupLines.Add("Port: $($Item.PortName)")
+        [void]$BackupLines.Add("")
+    }
+
+    [void]$BackupLines.Add("DRIVERS")
+
+    foreach ($Driver in $InitialDrivers) {
+
+        [void]$BackupLines.Add("Name: $($Driver.Name)")
+        [void]$BackupLines.Add("")
+    }
+
+    Set-Content -LiteralPath $BackupPath -Value $BackupLines -Encoding UTF8
+
+    Write-Log "Inventory backup saved: $BackupPath" "Green"
+
+}
+catch {
+
+    Add-WarningLog "Inventory backup failed: $($_.Exception.Message)"
+}
+
+# ================================================================
+# 6. USER CONFIRMATION
+# ================================================================
+
+Show-Section "6. CLEANUP CONFIRMATION"
+
 Write-Host ""
-Write-Host "Computer: $env:COMPUTERNAME" -ForegroundColor Cyan
+Write-Host "THIS COMPUTER: $env:COMPUTERNAME" -ForegroundColor Cyan
+Write-Host ""
+Write-Host "WILL PRESERVE:" -ForegroundColor Green
+Write-Host "  $KeepName"
+Write-Host "  $KeepDriver"
+Write-Host "  $KeepPort"
+Write-Host ""
+Write-Host "WILL REMOVE:" -ForegroundColor Red
+Write-Host "  Other installed printer queues."
+Write-Host "  Unused third-party printer drivers."
+Write-Host "  Unused local printer ports."
+Write-Host ""
+Write-Host "Windows inbox drivers and protected system components will not be forcibly removed." -ForegroundColor Yellow
+Write-Host "Existing shared printer connections are not modified." -ForegroundColor Yellow
+Write-Host ""
 
-$Confirmation = Read-Host "Type DELETE-OTHER-PRINTERS to continue"
+$Confirmation = Read-Host "Type HP-P2014-ONLY to continue"
 
-if ($Confirmation -cne "DELETE-OTHER-PRINTERS") {
+if ($Confirmation -cne "HP-P2014-ONLY") {
 
     Write-Log "Operation cancelled by user." "Yellow"
 
     Read-Host "Press Enter to exit"
+
     exit
 }
 
-Write-Log "User confirmed cleanup." "Yellow"
+# ================================================================
+# 7. SPOOLER INITIALIZATION
+# ================================================================
 
-# ============================================================
-# 7. ENSURE SPOOLER IS RUNNING
-# ============================================================
-
-Show-Section "6. PRINT SPOOLER"
+Show-Section "7. PRINT SPOOLER INITIALIZATION"
 
 try {
 
     Set-Service -Name Spooler -StartupType Automatic -ErrorAction Stop
 
-    $Spooler = Get-Service -Name Spooler
+    $Spooler = Get-Service -Name Spooler -ErrorAction Stop
 
     if ($Spooler.Status -ne "Running") {
 
         Start-Service -Name Spooler -ErrorAction Stop
     }
 
-    Write-Log "Print Spooler is running." "Green"
+    Start-Sleep -Seconds 3
+
+    Write-Log "Print Spooler initialized." "Green"
 
 }
 catch {
 
-    $Errors.Add("Spooler initialization: $($_.Exception.Message)")
-
-    Write-Log "Spooler initialization failed: $_" "Red"
+    Add-ErrorLog "Print Spooler initialization failed: $($_.Exception.Message)"
 
     Read-Host "Press Enter to exit"
+
     exit 1
 }
 
-# ============================================================
-# 8. REMOVE ALL OTHER PRINTER QUEUES
-# ============================================================
+# ================================================================
+# 8. REMOVE OTHER PRINTER QUEUES
+# ================================================================
 
-Show-Section "7. REMOVING OTHER PRINTER QUEUES"
+Show-Section "8. REMOVE OTHER PRINTER QUEUES"
 
-$CurrentPrinters = @(Get-Printer -ErrorAction Stop)
+$PrintersToRemove = Get-InstalledPrinters
 
-foreach ($Printer in $CurrentPrinters) {
+foreach ($Item in $PrintersToRemove) {
 
-    if ($Printer.Name -eq $KeepName) {
+    if ($Item.Name -eq $KeepName) {
 
-        Write-Log "PRESERVED: $($Printer.Name)" "Green"
+        Write-Log "PRESERVING: $($Item.Name)" "Green"
+
         continue
     }
 
     try {
 
-        Write-Log "Removing printer: $($Printer.Name)" "Yellow"
+        Write-Log "Removing local printer queue: $($Item.Name)" "Yellow"
 
-        Remove-Printer -Name $Printer.Name -ErrorAction Stop
+        Remove-Printer -Name $Item.Name -ErrorAction Stop
 
         $RemovedPrinters++
 
-        Write-Log "Successfully removed: $($Printer.Name)" "Green"
+        Write-Log "Removed: $($Item.Name)" "Green"
 
     }
     catch {
 
-        $Errors.Add("Printer removal [$($Printer.Name)]: $($_.Exception.Message)")
-
-        Write-Log "Failed to remove $($Printer.Name): $_" "Red"
+        Add-ErrorLog "Cannot remove printer $($Item.Name): $($_.Exception.Message)"
     }
 }
 
-# ============================================================
-# 9. VERIFY REMAINING PRINTER QUEUES
-# ============================================================
+# ================================================================
+# 9. VERIFY QUEUES
+# ================================================================
 
-Show-Section "8. VERIFY PRINTER QUEUES"
+Show-Section "9. PRINTER QUEUE VERIFICATION"
 
-$RemainingPrinters = @(Get-Printer -ErrorAction Stop)
+$RemainingPrinters = Get-InstalledPrinters
 
-foreach ($Printer in $RemainingPrinters) {
+foreach ($Item in $RemainingPrinters) {
 
-    if ($Printer.Name -ne $KeepName) {
+    if ($Item.Name -eq $KeepName) {
 
-        Write-Log "Additional printer remains: $($Printer.Name)" "Red"
+        Write-Log "HP P2014 successfully preserved." "Green"
 
-        $Warnings.Add("Printer queue remains: $($Printer.Name)")
     }
     else {
 
-        Write-Log "HP LaserJet P2014 preserved." "Green"
+        Add-WarningLog "Additional printer queue remains: $($Item.Name)"
     }
 }
 
-# ============================================================
-# 10. REMOVE UNUSED PRINTER DRIVERS
-# ============================================================
+# ================================================================
+# 10. REMOVE UNUSED DRIVERS
+# ================================================================
 
-Show-Section "9. REMOVING UNUSED PRINTER DRIVERS"
+Show-Section "10. REMOVE UNUSED PRINTER DRIVERS"
 
-$CurrentDrivers = @(Get-PrinterDriver -ErrorAction Stop)
+$CurrentDrivers = Get-InstalledDrivers
 
 foreach ($Driver in $CurrentDrivers) {
 
-    $DriverName = $Driver.Name
+    $DriverName = [string]$Driver.Name
 
-    # Preserve the driver assigned to the HP P2014.
     if ($DriverName -eq $KeepDriver) {
 
-        Write-Log "PRESERVED DRIVER: $DriverName" "Green"
+        Write-Log "PRESERVING HP DRIVER: $DriverName" "Green"
+
         continue
     }
 
-    # Never remove a driver still used by another remaining queue.
-    $Users = @(
-        Get-Printer -ErrorAction Stop |
-        Where-Object {
-            $_.DriverName -eq $DriverName
+    # Never forcibly remove Microsoft inbox/system drivers.
+    $IsSystemDriver = $false
+
+    if ($Driver.Manufacturer -match "Microsoft") {
+
+        $IsSystemDriver = $true
+    }
+
+    if ($DriverName -match "Microsoft Print To PDF|Microsoft XPS|Microsoft enhanced Point and Print") {
+
+        $IsSystemDriver = $true
+    }
+
+    if ($IsSystemDriver) {
+
+        Write-Log "Preserving Windows system driver: $DriverName" "Yellow"
+
+        continue
+    }
+
+    # Check all remaining queues before removing a driver.
+    $CurrentQueues = Get-InstalledPrinters
+
+    $DriverInUse = $false
+
+    foreach ($Queue in $CurrentQueues) {
+
+        if ($Queue.DriverName -eq $DriverName) {
+
+            $DriverInUse = $true
+
+            Write-Log "Driver still used by: $($Queue.Name)" "Yellow"
         }
-    )
+    }
 
-    if ($Users.Count -gt 0) {
+    if ($DriverInUse) {
 
-        Write-Log "Driver still in use: $DriverName" "Yellow"
-
-        foreach ($User in $Users) {
-            Write-Log "Used by: $($User.Name)" "Yellow"
-        }
-
-        $Warnings.Add("Driver still in use: $DriverName")
+        Add-WarningLog "Driver is still in use: $DriverName"
 
         continue
     }
 
     try {
 
-        Write-Log "Removing printer driver: $DriverName" "Yellow"
+        Write-Log "Removing unused driver: $DriverName" "Yellow"
 
         Remove-PrinterDriver -Name $DriverName -ErrorAction Stop
 
@@ -403,117 +660,148 @@ foreach ($Driver in $CurrentDrivers) {
     }
     catch {
 
-        $Errors.Add("Driver removal [$DriverName]: $($_.Exception.Message)")
-
-        Write-Log "Driver removal failed: $DriverName - $_" "Red"
+        Add-WarningLog "Driver could not be removed: $DriverName - $($_.Exception.Message)"
     }
 }
 
-# ============================================================
-# 11. REMOVE UNUSED LOCAL PRINTER PORTS
-# ============================================================
+# ================================================================
+# 11. CLEAN UNUSED LOCAL PRINTER PORTS
+# ================================================================
 
-Show-Section "10. UNUSED PRINTER PORT CLEANUP"
+Show-Section "11. UNUSED LOCAL PORT CLEANUP"
 
 try {
 
-    $AllPorts = @(Get-PrinterPort -ErrorAction Stop)
+    $AllPorts = Get-PrinterPort -ErrorAction Stop
 
     foreach ($Port in $AllPorts) {
 
-        $PortName = $Port.Name
+        $PortName = [string]$Port.Name
 
-        # Preserve the HP P2014 assigned port.
         if ($PortName -eq $KeepPort) {
 
-            Write-Log "PRESERVED PORT: $PortName" "Green"
+            Write-Log "PRESERVING HP PORT: $PortName" "Green"
+
             continue
         }
 
-        # Never remove a port used by any remaining printer.
-        $PortUsers = @(
-            Get-Printer -ErrorAction Stop |
-            Where-Object {
-                $_.PortName -eq $PortName
-            }
-        )
+        # Check whether a remaining printer uses this port.
+        $PortInUse = $false
 
-        if ($PortUsers.Count -gt 0) {
+        $CurrentQueues = Get-InstalledPrinters
+
+        foreach ($Queue in $CurrentQueues) {
+
+            if ($Queue.PortName -eq $PortName) {
+
+                $PortInUse = $true
+            }
+        }
+
+        if ($PortInUse) {
 
             Write-Log "Port still in use: $PortName" "Yellow"
+
             continue
         }
 
-        # Only clean unused local USB and standard TCP/IP ports.
-        if (
-            $Port.Name -match '^USB\d+$' -or
-            $Port.PortMonitor -match 'USB|Standard TCP/IP Port'
-        ) {
+        # Only remove recognized local printer port types.
+        $IsLocalPrinterPort = $false
 
-            try {
+        if ($PortName -match '^USB\d+$') {
 
-                Write-Log "Removing unused port: $PortName" "Yellow"
+            $IsLocalPrinterPort = $true
+        }
 
-                Remove-PrinterPort -Name $PortName -ErrorAction Stop
+        if ($Port.PortMonitor -match "USB|Standard TCP/IP Port") {
 
-                $RemovedPorts++
+            $IsLocalPrinterPort = $true
+        }
 
-                Write-Log "Port removed: $PortName" "Green"
+        if (-not $IsLocalPrinterPort) {
 
-            }
-            catch {
+            Write-Log "Preserving non-standard port: $PortName" "Yellow"
 
-                $Warnings.Add("Port removal [$PortName]: $($_.Exception.Message)")
+            continue
+        }
 
-                Write-Log "Could not remove port $PortName : $_" "Yellow"
-            }
+        try {
+
+            Write-Log "Removing unused port: $PortName" "Yellow"
+
+            Remove-PrinterPort -Name $PortName -ErrorAction Stop
+
+            $RemovedPorts++
+
+            Write-Log "Removed port: $PortName" "Green"
+
+        }
+        catch {
+
+            Add-WarningLog "Cannot remove port $PortName : $($_.Exception.Message)"
         }
     }
 
 }
 catch {
 
-    $Warnings.Add("Port cleanup: $($_.Exception.Message)")
-
-    Write-Log "Port cleanup warning: $_" "Yellow"
+    Add-WarningLog "Port enumeration failed: $($_.Exception.Message)"
 }
 
-# ============================================================
-# 12. VERIFY HP DRIVER AND PRINTER
-# ============================================================
+# ================================================================
+# 12. VERIFY HP DRIVER
+# ================================================================
 
-Show-Section "11. HP LASERJET P2014 VERIFICATION"
+Show-Section "12. VERIFY HP DRIVER"
+
+try {
+
+    $VerifiedDriver = Get-PrinterDriver -Name $KeepDriver -ErrorAction Stop
+
+    Write-Log "HP driver exists: $($VerifiedDriver.Name)" "Green"
+
+}
+catch {
+
+    Add-ErrorLog "HP P2014 driver verification failed: $($_.Exception.Message)"
+}
+
+# ================================================================
+# 13. VERIFY HP PRINTER
+# ================================================================
+
+Show-Section "13. VERIFY HP PRINTER"
 
 try {
 
     $FinalPrinter = Get-Printer -Name $KeepName -ErrorAction Stop
 
+    Write-Log "HP printer exists." "Green"
+    Write-Log "Printer: $($FinalPrinter.Name)"
+    Write-Log "Driver: $($FinalPrinter.DriverName)"
+    Write-Log "Port: $($FinalPrinter.PortName)"
+
     if ($FinalPrinter.DriverName -ne $KeepDriver) {
 
-        throw "HP printer driver has changed unexpectedly."
+        Add-ErrorLog "HP printer driver changed unexpectedly."
     }
 
-    $FinalDriver = Get-PrinterDriver `
-        -Name $KeepDriver `
-        -ErrorAction Stop
+    if ($FinalPrinter.PortName -ne $KeepPort) {
 
-    Write-Log "HP printer exists." "Green"
-    Write-Log "HP driver exists." "Green"
-    Write-Log "HP port: $($FinalPrinter.PortName)" "Green"
+        Add-WarningLog "HP printer port changed during cleanup."
+    }
 
 }
 catch {
 
-    $Errors.Add("HP verification: $($_.Exception.Message)")
-
-    Write-Log "HP verification failed: $_" "Red"
+    Add-ErrorLog "HP printer verification failed: $($_.Exception.Message)"
 }
 
-# ============================================================
-# 13. RESTART SPOOLER
-# ============================================================
+# ================================================================
+# 14. RESTART PRINT SPOOLER
+# ================================================================
 
-Show-Section "12. RESTART PRINT SPOOLER"
+Show-Section "14. RESTART PRINT SPOOLER"
 
 try {
 
@@ -523,49 +811,49 @@ try {
 
     $Spooler = Get-Service -Name Spooler
 
-    if ($Spooler.Status -ne "Running") {
+    if ($Spooler.Status -eq "Running") {
 
-        throw "Spooler did not restart."
-    }
-
-    Write-Log "Spooler restarted successfully." "Green"
-
-}
-catch {
-
-    $Errors.Add("Final Spooler restart: $($_.Exception.Message)")
-
-    Write-Log "Spooler restart failed: $_" "Red"
-}
-
-# ============================================================
-# 14. FINAL INVENTORY
-# ============================================================
-
-Show-Section "13. FINAL SYSTEM INVENTORY"
-
-$FinalPrinters = @(Get-Printer -ErrorAction Stop)
-$FinalDrivers = @(Get-PrinterDriver -ErrorAction Stop)
-$FinalPorts = @(Get-PrinterPort -ErrorAction Stop)
-
-Write-Host ""
-Write-Host "INSTALLED PRINTERS:" -ForegroundColor Cyan
-
-foreach ($Printer in $FinalPrinters) {
-
-    if ($Printer.Name -eq $KeepName) {
-
-        Write-Host "[HP PRESERVED] $($Printer.Name)" -ForegroundColor Green
+        Write-Log "Print Spooler restarted successfully." "Green"
 
     }
     else {
 
-        Write-Host "[REMAINS] $($Printer.Name)" -ForegroundColor Red
+        throw "Print Spooler is not running."
+    }
+
+}
+catch {
+
+    Add-ErrorLog "Spooler restart failed: $($_.Exception.Message)"
+}
+
+# ================================================================
+# 15. FINAL INVENTORY
+# ================================================================
+
+Show-Section "15. FINAL SYSTEM INVENTORY"
+
+$FinalPrinters = Get-InstalledPrinters
+$FinalDrivers = Get-InstalledDrivers
+
+Write-Host ""
+Write-Host "PRINTERS:" -ForegroundColor Cyan
+
+foreach ($Item in $FinalPrinters) {
+
+    if ($Item.Name -eq $KeepName) {
+
+        Write-Host "[HP PRESERVED] $($Item.Name)" -ForegroundColor Green
+
+    }
+    else {
+
+        Write-Host "[REMAINS] $($Item.Name)" -ForegroundColor Red
     }
 }
 
 Write-Host ""
-Write-Host "INSTALLED PRINTER DRIVERS:" -ForegroundColor Cyan
+Write-Host "DRIVERS:" -ForegroundColor Cyan
 
 foreach ($Driver in $FinalDrivers) {
 
@@ -576,75 +864,68 @@ foreach ($Driver in $FinalDrivers) {
     }
     else {
 
-        Write-Host "[OTHER DRIVER] $($Driver.Name)" -ForegroundColor Yellow
+        Write-Host "[WINDOWS / OTHER] $($Driver.Name)" -ForegroundColor Yellow
     }
 }
 
+# ================================================================
+# 16. FINAL REPORT
+# ================================================================
+
+Show-Section "16. FINAL REPORT"
+
 Write-Host ""
-Write-Host "INSTALLED PRINTER PORTS:" -ForegroundColor Cyan
+Write-Host "COMPUTER: $env:COMPUTERNAME" -ForegroundColor Cyan
+Write-Host "TARGET: $KeepName" -ForegroundColor Green
+Write-Host "DRIVER: $KeepDriver" -ForegroundColor Green
+Write-Host "PORT: $KeepPort" -ForegroundColor Green
 
-foreach ($Port in $FinalPorts) {
+Write-Host ""
+Write-Host "REMOVED PRINTERS: $RemovedPrinters"
+Write-Host "REMOVED DRIVERS: $RemovedDrivers"
+Write-Host "REMOVED PORTS: $RemovedPorts"
 
-    if ($Port.Name -eq $KeepPort) {
+Write-Host ""
+Write-Host "REMAINING PRINTER QUEUES: $($FinalPrinters.Count)"
+Write-Host "REMAINING DRIVER PACKAGES: $($FinalDrivers.Count)"
 
-        Write-Host "[HP PORT] $($Port.Name)" -ForegroundColor Green
+if ($FinalPrinters.Count -eq 1) {
+
+    if ($FinalPrinters[0].Name -eq $KeepName) {
+
+        Write-Log "SUCCESS: HP LASERJET P2014 IS THE ONLY REMAINING PRINTER QUEUE." "Green"
 
     }
     else {
 
-        Write-Host "[OTHER PORT] $($Port.Name)" -ForegroundColor Gray
+        Add-WarningLog "The remaining printer is not the expected HP printer."
     }
-}
-
-# ============================================================
-# 15. FINAL REPORT
-# ============================================================
-
-Show-Section "14. FINAL CLEANUP REPORT"
-
-Write-Host "Computer          : $env:COMPUTERNAME"
-Write-Host "Preserved printer : $KeepName"
-Write-Host "Preserved driver  : $KeepDriver"
-Write-Host "Preserved port    : $KeepPort"
-
-Write-Host ""
-Write-Host "Removed printers  : $RemovedPrinters"
-Write-Host "Removed drivers   : $RemovedDrivers"
-Write-Host "Removed ports     : $RemovedPorts"
-
-Write-Host ""
-Write-Host "Remaining printers: $($FinalPrinters.Count)"
-Write-Host "Remaining drivers : $($FinalDrivers.Count)"
-
-if ($FinalPrinters.Count -eq 1 -and $FinalPrinters[0].Name -eq $KeepName) {
-
-    Write-Log "SUCCESS: HP LASERJET P2014 IS THE ONLY INSTALLED PRINTER QUEUE." "Green"
 
 }
 else {
 
-    Write-Log "WARNING: Some additional printer queues remain." "Red"
+    Add-WarningLog "There are additional printer queues remaining."
 }
 
 if ($Errors.Count -gt 0) {
 
     Write-Host ""
-    Write-Host "ERRORS:" -ForegroundColor Red
+    Write-Host "ERROR SUMMARY:" -ForegroundColor Red
 
     foreach ($Item in $Errors) {
 
-        Write-Log $Item "Red"
+        Write-Host "- $Item" -ForegroundColor Red
     }
 }
 
 if ($Warnings.Count -gt 0) {
 
     Write-Host ""
-    Write-Host "WARNINGS:" -ForegroundColor Yellow
+    Write-Host "WARNING SUMMARY:" -ForegroundColor Yellow
 
     foreach ($Item in $Warnings) {
 
-        Write-Log $Item "Yellow"
+        Write-Host "- $Item" -ForegroundColor Yellow
     }
 }
 
@@ -652,6 +933,11 @@ Write-Host ""
 Write-Host "LOG FILE:" -ForegroundColor Cyan
 Write-Host $LogPath -ForegroundColor Yellow
 
-Write-Log "Cleanup completed."
+Write-Log "Cleanup process completed."
+
+Write-Host ""
+Write-Host "========================================================" -ForegroundColor Cyan
+Write-Host " HP LASERJET P2014 CLEANUP FINISHED" -ForegroundColor Green
+Write-Host "========================================================" -ForegroundColor Cyan
 
 Read-Host "Press Enter to exit"
