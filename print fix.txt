@@ -7,7 +7,8 @@ $PrinterName = "HP LaserJet P2014"
 $LogPath = "$env:USERPROFILE\Desktop\HP_P2014_SMART_REPAIR.log"
 
 # ============================================================
-# HP LASERJET P2014 - SMART USB REPAIR
+# HP LASERJET P2014 - ADVANCED AUTOMATIC REPAIR v5.0
+# Windows 10 / Windows 11
 # Windows PowerShell 5.1
 # ============================================================
 
@@ -22,15 +23,23 @@ function Write-Log {
     Write-Host $Line -ForegroundColor $Color
 
     try {
-        Add-Content -Path $LogPath -Value $Line -ErrorAction Stop
+        Add-Content -LiteralPath $LogPath -Value $Line -ErrorAction Stop
     }
     catch {}
+}
+
+function Show-Section {
+    param([string]$Name)
+
+    Write-Host ""
+    Write-Host "==================================================" -ForegroundColor DarkCyan
+    Write-Host " $Name" -ForegroundColor Yellow
+    Write-Host "==================================================" -ForegroundColor DarkCyan
 }
 
 function Test-Administrator {
 
     $Identity = [Security.Principal.WindowsIdentity]::GetCurrent()
-
     $Principal = New-Object Security.Principal.WindowsPrincipal($Identity)
 
     return $Principal.IsInRole(
@@ -43,48 +52,64 @@ function Get-TargetPrinter {
     $Printers = @(Get-Printer -ErrorAction Stop)
 
     $Found = $Printers |
-        Where-Object {
-            $_.Name -eq $PrinterName
-        } |
+        Where-Object { $_.Name -eq $PrinterName } |
         Select-Object -First 1
 
     if (-not $Found) {
-
         $Found = $Printers |
-            Where-Object {
-                $_.Name -like "*P2014*"
-            } |
+            Where-Object { $_.Name -like "*P2014*" } |
             Select-Object -First 1
     }
 
     return $Found
 }
 
-function Show-Section {
+function Get-PrinterJobs {
+
     param([string]$Name)
 
-    Write-Host ""
-    Write-Host "==================================================" -ForegroundColor DarkCyan
-    Write-Host " $Name" -ForegroundColor Yellow
-    Write-Host "==================================================" -ForegroundColor DarkCyan
+    try {
+        return @(Get-PrintJob -PrinterName $Name -ErrorAction Stop)
+    }
+    catch {
+        Write-Log "Unable to inspect print queue: $_" "Yellow"
+        return @()
+    }
+}
+
+function Get-UsbPrinterDevices {
+
+    if (-not (Get-Command Get-PnpDevice -ErrorAction SilentlyContinue)) {
+        return @()
+    }
+
+    try {
+        return @(
+            Get-PnpDevice -PresentOnly -ErrorAction Stop |
+            Where-Object {
+                $_.InstanceId -match '^USBPRINT\\' -or
+                $_.FriendlyName -match 'HP.*P2014|HP.*LaserJet P2014'
+            }
+        )
+    }
+    catch {
+        Write-Log "USB device enumeration failed: $_" "Yellow"
+        return @()
+    }
 }
 
 # ============================================================
-# ADMINISTRATOR CHECK
+# ADMINISTRATOR ELEVATION
 # ============================================================
 
 if (-not (Test-Administrator)) {
 
-    Write-Host "Administrator permission required." -ForegroundColor Yellow
-
-    $ScriptPath = $MyInvocation.MyCommand.Path
+    $ScriptPath = $PSCommandPath
 
     if ([string]::IsNullOrWhiteSpace($ScriptPath)) {
-
-        Write-Host "Save this code as a PS1 file and run it again." -ForegroundColor Red
-
+        Write-Host "Save this script as a PS1 file and run it again." -ForegroundColor Red
         Read-Host "Press Enter to exit"
-        exit
+        exit 1
     }
 
     Start-Process powershell.exe -Verb RunAs -ArgumentList @(
@@ -102,77 +127,97 @@ if (-not (Test-Administrator)) {
 
 Clear-Host
 
-"HP LASERJET P2014 SMART REPAIR LOG" |
-    Set-Content -Path $LogPath
-
-Write-Host "HP LASERJET P2014 SMART REPAIR" -ForegroundColor Cyan
-Write-Host "AUTOMATIC USB / DRIVER / SPOOLER DIAGNOSTICS" -ForegroundColor Cyan
-
-Write-Log "Repair process started."
+"HP LASERJET P2014 ADVANCED REPAIR LOG" |
+    Set-Content -LiteralPath $LogPath
 
 $RepairErrors = @()
+$Warnings = @()
+$ActualName = $null
+$OriginalPort = $null
+
+Write-Host "HP LASERJET P2014 - ADVANCED REPAIR v5.0" -ForegroundColor Cyan
+Write-Host "AUTOMATIC USB / DRIVER / QUEUE / SPOOLER REPAIR" -ForegroundColor Cyan
+
+Write-Log "Repair process started."
+Write-Log "Windows version: $([Environment]::OSVersion.Version)"
 
 # ============================================================
-# 1. CHECK WINDOWS PRINT SERVICE
+# 1. PRINT MANAGEMENT MODULE
 # ============================================================
 
-Show-Section "1. PRINT SPOOLER DIAGNOSTICS"
+Show-Section "1. PRINT MANAGEMENT"
 
 try {
 
-    $Spooler = Get-Service -Name Spooler
+    Import-Module PrintManagement -ErrorAction Stop
 
-    if ($Spooler.Status -ne "Running") {
-
-        Write-Log "Print Spooler is stopped. Starting service..." "Yellow"
-
-        Set-Service -Name Spooler -StartupType Automatic
-
-        Start-Service -Name Spooler
-
-    }
-    else {
-
-        Write-Log "Print Spooler is running." "Green"
-    }
-
-    Set-Service -Name Spooler -StartupType Automatic
+    Write-Log "PrintManagement module loaded." "Green"
 
 }
 catch {
 
-    $RepairErrors += "Spooler: $($_.Exception.Message)"
+    $RepairErrors += "PrintManagement module: $($_.Exception.Message)"
+
+    Write-Log "PrintManagement module unavailable: $_" "Red"
+
+    Read-Host "Press Enter to exit"
+    exit 1
+}
+
+# ============================================================
+# 2. SPOOLER SERVICE REPAIR
+# ============================================================
+
+Show-Section "2. PRINT SPOOLER REPAIR"
+
+try {
+
+    Set-Service -Name Spooler -StartupType Automatic -ErrorAction Stop
+
+    $Spooler = Get-Service -Name Spooler -ErrorAction Stop
+
+    if ($Spooler.Status -ne "Running") {
+
+        Write-Log "Starting Print Spooler..." "Yellow"
+
+        Start-Service -Name Spooler -ErrorAction Stop
+
+    }
+
+    (Get-Service -Name Spooler).WaitForStatus(
+        [System.ServiceProcess.ServiceControllerStatus]::Running,
+        [TimeSpan]::FromSeconds(15)
+    )
+
+    Write-Log "Print Spooler is running." "Green"
+
+}
+catch {
+
+    $RepairErrors += "Spooler startup: $($_.Exception.Message)"
 
     Write-Log "Spooler repair failed: $_" "Red"
 }
 
 # ============================================================
-# 2. FIND PRINTER
+# 3. PRINTER DETECTION
 # ============================================================
 
-Show-Section "2. PRINTER DETECTION"
-
-$Printer = $null
+Show-Section "3. PRINTER DETECTION"
 
 try {
 
     $Printer = Get-TargetPrinter
 
     if (-not $Printer) {
-
-        Write-Log "HP LaserJet P2014 not found in installed printers." "Red"
-
-        Write-Host ""
-        Write-Host "Available printers:" -ForegroundColor Yellow
-
-        Get-Printer |
-            Format-Table Name, DriverName, PortName -AutoSize
-
-        throw "Printer is not installed."
+        throw "HP LaserJet P2014 is not installed."
     }
 
-    Write-Log "Printer detected: $($Printer.Name)" "Green"
-    Write-Log "Current port: $($Printer.PortName)"
+    $ActualName = $Printer.Name
+    $OriginalPort = $Printer.PortName
+
+    Write-Log "Printer: $ActualName" "Green"
+    Write-Log "Current port: $OriginalPort"
     Write-Log "Driver: $($Printer.DriverName)"
 
 }
@@ -182,21 +227,96 @@ catch {
 
     Write-Log $_.Exception.Message "Red"
 
+    Get-Printer |
+        Format-Table Name, DriverName, PortName -AutoSize
+
     Read-Host "Press Enter to exit"
-    exit
+    exit 1
 }
 
-$ActualName = $Printer.Name
-$OriginalPort = $Printer.PortName
-
 # ============================================================
-# 3. CHECK USB PORTS
+# 4. USB HARDWARE RESCAN
 # ============================================================
 
-Show-Section "3. USB PORT DETECTION"
+Show-Section "4. USB HARDWARE RESCAN"
+
+try {
+
+    $PnpUtil = Join-Path $env:SystemRoot "System32\pnputil.exe"
+
+    if (Test-Path $PnpUtil) {
+
+        Write-Log "Requesting Windows Plug and Play device rescan..."
+
+        $ScanOutput = & $PnpUtil /scan-devices 2>&1
+
+        foreach ($Line in $ScanOutput) {
+            Write-Log "$Line"
+        }
+
+        Start-Sleep -Seconds 5
+
+        Write-Log "Hardware rescan completed." "Green"
+
+    }
+    else {
+
+        Write-Log "PnPUtil unavailable. Skipping hardware rescan." "Yellow"
+    }
+
+}
+catch {
+
+    $Warnings += "USB rescan: $($_.Exception.Message)"
+
+    Write-Log "USB rescan warning: $_" "Yellow"
+}
+
+# ============================================================
+# 5. PHYSICAL USB DEVICE DIAGNOSTICS
+# ============================================================
+
+Show-Section "5. PHYSICAL USB DEVICE DIAGNOSTICS"
+
+$UsbDevices = @(Get-UsbPrinterDevices)
+
+if ($UsbDevices.Count -gt 0) {
+
+    foreach ($Device in $UsbDevices) {
+
+        Write-Log "Device: $($Device.FriendlyName)"
+        Write-Log "Instance ID: $($Device.InstanceId)"
+        Write-Log "Status: $($Device.Status)"
+
+        if ($Device.Status -ne "OK") {
+
+            Write-Log "USB device has an abnormal status." "Red"
+
+            $Warnings += "USB device status: $($Device.Status)"
+        }
+        else {
+
+            Write-Log "USB device is operational at PnP level." "Green"
+        }
+    }
+
+}
+else {
+
+    Write-Log "No matching present USB printer device detected." "Red"
+
+    $Warnings += "Physical USB printer was not positively identified."
+}
+
+# ============================================================
+# 6. USB PORT DETECTION
+# ============================================================
+
+Show-Section "6. USB PORT DETECTION"
 
 $AllPorts = @()
 $UsbPorts = @()
+$CurrentPortObject = $null
 
 try {
 
@@ -210,125 +330,64 @@ try {
         }
     )
 
-    Write-Log "Installed printer ports: $($AllPorts.Count)"
+    Write-Log "Total installed ports: $($AllPorts.Count)"
 
-    if ($UsbPorts.Count -gt 0) {
+    foreach ($Port in $UsbPorts) {
 
-        foreach ($Port in $UsbPorts) {
+        Write-Log "USB Port: $($Port.Name)" "Green"
+    }
 
-            Write-Log "USB PORT FOUND: $($Port.Name)" "Green"
-        }
+    $CurrentPortObject = $AllPorts |
+        Where-Object {
+            $_.Name -eq $OriginalPort
+        } |
+        Select-Object -First 1
+
+    if ($CurrentPortObject) {
+
+        Write-Log "Current port exists: $OriginalPort" "Green"
 
     }
     else {
 
-        Write-Log "No USB printer ports found." "Red"
+        Write-Log "Current port is missing: $OriginalPort" "Red"
+
+        $Warnings += "Current printer port does not exist."
     }
 
 }
 catch {
 
-    $RepairErrors += "USB port detection: $($_.Exception.Message)"
+    $RepairErrors += "Port detection: $($_.Exception.Message)"
 
-    Write-Log "USB port detection failed: $_" "Red"
+    Write-Log "Port detection failed: $_" "Red"
 }
 
 # ============================================================
-# 4. CHECK PHYSICAL USB DEVICES
+# 7. SAFE PORT REPAIR
 # ============================================================
 
-Show-Section "4. PHYSICAL USB DEVICE DETECTION"
-
-$UsbDevices = @()
-
-try {
-
-    if (Get-Command Get-PnpDevice -ErrorAction SilentlyContinue) {
-
-        $UsbDevices = @(
-            Get-PnpDevice -PresentOnly -ErrorAction Stop |
-            Where-Object {
-                $_.InstanceId -match 'USBPRINT\\|USB\\VID_' -or
-                $_.FriendlyName -match 'HP.*LaserJet|LaserJet.*P2014'
-            }
-        )
-
-        foreach ($Device in $UsbDevices) {
-
-            Write-Log "DEVICE: $($Device.FriendlyName)"
-            Write-Log "INSTANCE: $($Device.InstanceId)"
-            Write-Log "STATUS: $($Device.Status)"
-
-            if ($Device.Status -ne "OK") {
-
-                Write-Log "USB device has an abnormal status." "Yellow"
-            }
-        }
-
-        if ($UsbDevices.Count -eq 0) {
-
-            Write-Log "No matching physical USB printer device detected." "Red"
-        }
-    }
-    else {
-
-        Write-Log "Get-PnpDevice is unavailable." "Yellow"
-    }
-
-}
-catch {
-
-    Write-Log "USB hardware scan error: $_" "Yellow"
-}
-
-# ============================================================
-# 5. VERIFY CURRENT PORT
-# ============================================================
-
-Show-Section "5. PORT VALIDATION AND REPAIR"
-
-$CurrentPortExists = $false
-
-$CurrentPortObject = $AllPorts |
-    Where-Object {
-        $_.Name -eq $OriginalPort
-    } |
-    Select-Object -First 1
+Show-Section "7. PRINTER PORT VALIDATION"
 
 if ($CurrentPortObject) {
 
-    $CurrentPortExists = $true
-
-    Write-Log "Current port exists: $OriginalPort" "Green"
+    Write-Log "Keeping existing port: $OriginalPort" "Green"
 
 }
-else {
+elseif ($UsbPorts.Count -eq 1 -and $UsbDevices.Count -gt 0) {
 
-    Write-Log "Current port is missing: $OriginalPort" "Red"
-}
+    $CandidatePort = $UsbPorts[0].Name
 
-$SelectedPort = $null
-
-if ($CurrentPortExists) {
-
-    # Never change an existing valid port automatically.
-    $SelectedPort = $OriginalPort
-
-    Write-Log "Keeping existing valid port: $SelectedPort" "Green"
-
-}
-elseif ($UsbPorts.Count -eq 1) {
-
-    # A single available USB port is an unambiguous candidate.
-    $SelectedPort = $UsbPorts[0].Name
-
-    Write-Log "One valid USB candidate found: $SelectedPort" "Yellow"
+    Write-Log "One USB port candidate detected: $CandidatePort" "Yellow"
 
     try {
 
-        Set-Printer -Name $ActualName -PortName $SelectedPort -ErrorAction Stop
+        Set-Printer `
+            -Name $ActualName `
+            -PortName $CandidatePort `
+            -ErrorAction Stop
 
-        Write-Log "Printer port successfully reassigned." "Green"
+        Write-Log "Printer port reassigned to $CandidatePort." "Green"
 
     }
     catch {
@@ -336,96 +395,56 @@ elseif ($UsbPorts.Count -eq 1) {
         $RepairErrors += "Port reassignment: $($_.Exception.Message)"
 
         Write-Log "Port reassignment failed: $_" "Red"
-
-        $SelectedPort = $null
     }
 
 }
 elseif ($UsbPorts.Count -gt 1) {
 
-    Write-Log "Multiple USB ports exist. Automatic reassignment is unsafe." "Yellow"
-
-    Write-Log "No port has been changed."
+    Write-Log "Multiple USB ports exist. No automatic port change performed." "Yellow"
 
 }
 else {
 
-    Write-Log "No valid USB port available. Check the physical USB connection." "Red"
+    Write-Log "No safe alternative USB port was identified." "Red"
 }
 
 # ============================================================
-# 6. DRIVER DIAGNOSTICS
+# 8. DRIVER VALIDATION
 # ============================================================
 
-Show-Section "6. PRINTER DRIVER CHECK"
+Show-Section "8. DRIVER VALIDATION"
 
 try {
 
-    $Driver = Get-PrinterDriver -Name $Printer.DriverName -ErrorAction Stop
+    $Printer = Get-Printer -Name $ActualName -ErrorAction Stop
 
-    Write-Log "Driver installed: $($Driver.Name)" "Green"
+    $Driver = Get-PrinterDriver `
+        -Name $Printer.DriverName `
+        -ErrorAction Stop
 
-    Write-Log "Driver Manufacturer: $($Driver.Manufacturer)"
-
-    Write-Log "Driver Version: $($Driver.MajorVersion)"
+    Write-Log "Driver: $($Driver.Name)" "Green"
+    Write-Log "Manufacturer: $($Driver.Manufacturer)"
+    Write-Log "Driver version: $($Driver.MajorVersion)"
 
 }
 catch {
 
-    $RepairErrors += "Driver check: $($_.Exception.Message)"
+    $RepairErrors += "Driver validation: $($_.Exception.Message)"
 
-    Write-Log "Printer driver verification failed: $_" "Red"
+    Write-Log "Driver validation failed: $_" "Red"
 }
 
 # ============================================================
-# 7. REPAIR PRINTER QUEUE
+# 9. PRINTER STATUS AND PAUSE REPAIR
 # ============================================================
 
-Show-Section "7. PRINT QUEUE REPAIR"
+Show-Section "9. PRINTER STATUS REPAIR"
 
 try {
 
-    $Jobs = @(Get-PrintJob -PrinterName $ActualName -ErrorAction Stop)
-
-    Write-Log "Print jobs found: $($Jobs.Count)"
-
-    foreach ($Job in $Jobs) {
-
-        Write-Log "Job ID: $($Job.ID) | Status: $($Job.JobStatus)"
-
-        try {
-
-            if ($Job.JobStatus -match 'Paused') {
-
-                Resume-PrintJob `
-                    -PrinterName $ActualName `
-                    -ID $Job.ID `
-                    -ErrorAction Stop
-
-                Write-Log "Paused job resumed: $($Job.ID)" "Green"
-            }
-        }
-        catch {
-
-            Write-Log "Could not resume job $($Job.ID): $_" "Yellow"
-        }
-    }
-
-}
-catch {
-
-    Write-Log "Queue inspection failed: $_" "Yellow"
-}
-
-# ============================================================
-# 8. REPAIR PRINTER STATE
-# ============================================================
-
-Show-Section "8. PRINTER STATUS REPAIR"
-
-try {
-
-    $WmiPrinter = Get-CimInstance Win32_Printer |
+    $WmiPrinter = Get-CimInstance `
+        -ClassName Win32_Printer `
+        -ErrorAction Stop |
         Where-Object {
             $_.Name -eq $ActualName
         } |
@@ -433,58 +452,86 @@ try {
 
     if ($WmiPrinter) {
 
+        Write-Log "WMI printer detected." "Green"
+        Write-Log "Printer status: $($WmiPrinter.PrinterStatus)"
+        Write-Log "Extended detected status: $($WmiPrinter.ExtendedPrinterStatus)"
+        Write-Log "Work offline: $($WmiPrinter.WorkOffline)"
+        Write-Log "Paused: $($WmiPrinter.Paused)"
+        Write-Log "Error state: $($WmiPrinter.ErrorState)"
+
         if ($WmiPrinter.Paused) {
 
-            Invoke-CimMethod `
+            $ResumeResult = Invoke-CimMethod `
                 -InputObject $WmiPrinter `
                 -MethodName Resume `
-                -ErrorAction Stop | Out-Null
+                -ErrorAction Stop
 
-            Write-Log "Printer resumed." "Green"
-        }
-
-        if ($WmiPrinter.WorkOffline) {
-
-            Set-CimInstance `
-                -InputObject $WmiPrinter `
-                -Property @{ WorkOffline = $false } `
-                -ErrorAction Stop | Out-Null
-
-            Write-Log "Offline state cleared." "Green"
+            Write-Log "Resume result: $($ResumeResult.ReturnValue)" "Green"
         }
 
     }
+    else {
 
-    Set-Printer -Name $ActualName -ErrorAction Stop
+        Write-Log "WMI printer object not found." "Red"
+
+        $Warnings += "WMI printer object unavailable."
+    }
 
 }
 catch {
 
-    Write-Log "Printer state repair warning: $_" "Yellow"
+    $Warnings += "Printer status repair: $($_.Exception.Message)"
+
+    Write-Log "Printer status warning: $_" "Yellow"
 }
 
 # ============================================================
-# 9. RESTART PRINT SPOOLER
+# 10. PRINT QUEUE DIAGNOSTICS
 # ============================================================
 
-Show-Section "9. RESTARTING PRINT SERVICE"
+Show-Section "10. PRINT QUEUE DIAGNOSTICS"
+
+$JobsBefore = @(Get-PrinterJobs -Name $ActualName)
+
+Write-Log "Print jobs in queue: $($JobsBefore.Count)"
+
+foreach ($Job in $JobsBefore) {
+
+    Write-Log "Job ID: $($Job.ID)"
+    Write-Log "Document: $($Job.DocumentName)"
+    Write-Log "Status: $($Job.JobStatus)"
+    Write-Log "Submitted: $($Job.SubmittedTime)"
+
+    if ($Job.JobStatus -match 'Error|Offline|Blocked|Paused') {
+
+        Write-Log "Problematic print job detected: $($Job.ID)" "Yellow"
+
+        $Warnings += "Print queue contains problematic job ID $($Job.ID)."
+    }
+}
+
+# ============================================================
+# 11. PRINT SPOOLER RESTART
+# ============================================================
+
+Show-Section "11. PRINT SPOOLER RESTART"
 
 try {
 
-    Restart-Service -Name Spooler -Force -ErrorAction Stop
+    Restart-Service `
+        -Name Spooler `
+        -Force `
+        -ErrorAction Stop
 
     Start-Sleep -Seconds 5
 
-    $Spooler = Get-Service Spooler
+    $Spooler = Get-Service -Name Spooler
 
-    if ($Spooler.Status -eq "Running") {
-
-        Write-Log "Print Spooler restarted successfully." "Green"
+    if ($Spooler.Status -ne "Running") {
+        throw "Spooler is not running after restart."
     }
-    else {
 
-        throw "Print Spooler did not start."
-    }
+    Write-Log "Print Spooler restarted successfully." "Green"
 
 }
 catch {
@@ -495,66 +542,78 @@ catch {
 }
 
 # ============================================================
-# 10. FINAL PRINTER VALIDATION
+# 12. RECHECK PRINTER AND QUEUE
 # ============================================================
 
-Show-Section "10. FINAL DIAGNOSTICS"
-
-Start-Sleep -Seconds 3
+Show-Section "12. POST-REPAIR VERIFICATION"
 
 try {
 
-    $FinalPrinter = Get-Printer -Name $ActualName -ErrorAction Stop
+    Start-Sleep -Seconds 3
 
-    $FinalWmi = Get-CimInstance Win32_Printer |
+    $FinalPrinter = Get-Printer `
+        -Name $ActualName `
+        -ErrorAction Stop
+
+    $FinalWmi = Get-CimInstance `
+        -ClassName Win32_Printer `
+        -ErrorAction Stop |
         Where-Object {
             $_.Name -eq $ActualName
         } |
         Select-Object -First 1
 
-    Write-Host ""
-    Write-Host "PRINTER NAME : $($FinalPrinter.Name)"
-    Write-Host "PORT         : $($FinalPrinter.PortName)"
-    Write-Host "DRIVER       : $($FinalPrinter.DriverName)"
-    Write-Host "STATUS       : $($FinalPrinter.PrinterStatus)"
-    Write-Host "OFFLINE      : $($FinalWmi.WorkOffline)"
-    Write-Host "PAUSED       : $($FinalWmi.Paused)"
-    Write-Host "SPOOLER      : $((Get-Service Spooler).Status)"
+    $FinalJobs = @(Get-PrinterJobs -Name $ActualName)
 
-    Write-Log "Final port: $($FinalPrinter.PortName)"
-    Write-Log "Final printer status: $($FinalPrinter.PrinterStatus)"
+    Write-Log "Final port: $($FinalPrinter.PortName)" "Green"
+    Write-Log "Final driver: $($FinalPrinter.DriverName)"
+    Write-Log "Final status: $($FinalPrinter.PrinterStatus)"
+    Write-Log "Offline: $($FinalWmi.WorkOffline)"
+    Write-Log "Paused: $($FinalWmi.Paused)"
+    Write-Log "Remaining jobs: $($FinalJobs.Count)"
 
 }
 catch {
 
-    $RepairErrors += "Final diagnostics: $($_.Exception.Message)"
+    $RepairErrors += "Post-repair verification: $($_.Exception.Message)"
 
-    Write-Log "Final verification failed: $_" "Red"
+    Write-Log "Post-repair verification failed: $_" "Red"
 }
 
 # ============================================================
-# 11. SEND WINDOWS TEST PAGE
+# 13. SEND WINDOWS TEST PAGE
 # ============================================================
 
-Show-Section "11. TEST PAGE"
+Show-Section "13. WINDOWS TEST PAGE"
 
 try {
 
-    Write-Log "Submitting Windows test page..."
+    $JobsBeforeTest = @(Get-PrinterJobs -Name $ActualName)
 
-    $PrintProcess = Start-Process `
+    $TestPageArguments = 'printui.dll,PrintUIEntry /k /n "' + $ActualName + '"'
+
+    Write-Log "Submitting test page to: $ActualName"
+
+    $TestProcess = Start-Process `
         -FilePath "$env:SystemRoot\System32\rundll32.exe" `
-        -ArgumentList @(
-            "printui.dll,PrintUIEntry",
-            "/k",
-            "/n",
-            "`"$ActualName`""
-        ) `
+        -ArgumentList $TestPageArguments `
         -PassThru `
         -Wait `
         -ErrorAction Stop
 
-    Write-Log "Test page command completed. Exit code: $($PrintProcess.ExitCode)" "Green"
+    Write-Log "Test page command returned exit code: $($TestProcess.ExitCode)" "Green"
+
+    Start-Sleep -Seconds 5
+
+    $JobsAfterTest = @(Get-PrinterJobs -Name $ActualName)
+
+    Write-Log "Jobs before test: $($JobsBeforeTest.Count)"
+    Write-Log "Jobs after test: $($JobsAfterTest.Count)"
+
+    foreach ($Job in $JobsAfterTest) {
+
+        Write-Log "Test queue job: $($Job.ID) | $($Job.JobStatus)"
+    }
 
 }
 catch {
@@ -565,35 +624,97 @@ catch {
 }
 
 # ============================================================
-# 12. FINAL REPORT
+# 14. WINDOWS PRINT SERVICE EVENT LOG
 # ============================================================
 
-Show-Section "REPAIR REPORT"
+Show-Section "14. PRINT SERVICE EVENT DIAGNOSTICS"
+
+try {
+
+    $Events = @(
+        Get-WinEvent -FilterHashtable @{
+            LogName = "Microsoft-Windows-PrintService/Admin"
+            StartTime = (Get-Date).AddHours(-2)
+        } -MaxEvents 20 -ErrorAction Stop
+    )
+
+    if ($Events.Count -gt 0) {
+
+        foreach ($Event in $Events) {
+
+            Write-Log "EVENT ID: $($Event.Id) | LEVEL: $($Event.LevelDisplayName)"
+
+            Write-Log "MESSAGE: $($Event.Message)"
+        }
+
+    }
+    else {
+
+        Write-Log "No recent PrintService/Admin events found." "Green"
+    }
+
+}
+catch {
+
+    Write-Log "Print event log unavailable: $_" "Yellow"
+}
+
+# ============================================================
+# 15. FINAL REPORT
+# ============================================================
+
+Show-Section "FINAL REPAIR REPORT"
+
+Write-Host ""
 
 if ($RepairErrors.Count -eq 0) {
 
-    Write-Log "No critical PowerShell repair errors were reported." "Green"
+    Write-Log "No critical repair-script errors." "Green"
 
 }
 else {
 
-    Write-Log "Some repair operations need attention." "Yellow"
+    Write-Log "Repair completed with errors." "Red"
 
-    foreach ($ErrorItem in $RepairErrors) {
+    foreach ($Item in $RepairErrors) {
 
-        Write-Log $ErrorItem "Red"
+        Write-Log "ERROR: $Item" "Red"
+    }
+}
+
+if ($Warnings.Count -gt 0) {
+
+    Write-Host ""
+    Write-Log "WARNINGS:" "Yellow"
+
+    foreach ($Item in $Warnings) {
+
+        Write-Log "WARNING: $Item" "Yellow"
     }
 }
 
 Write-Host ""
-Write-Host "============================================" -ForegroundColor Cyan
-Write-Host " HP LASERJET P2014 SMART REPAIR FINISHED" -ForegroundColor Green
-Write-Host "============================================" -ForegroundColor Cyan
+Write-Host "==================================================" -ForegroundColor Cyan
+Write-Host " HP LASERJET P2014 - REPAIR FINISHED" -ForegroundColor Green
+Write-Host "==================================================" -ForegroundColor Cyan
 
-Write-Host "Log: $LogPath" -ForegroundColor Yellow
+Write-Host "Printer       : $ActualName"
+Write-Host "Original Port : $OriginalPort"
+
+if ($FinalPrinter) {
+
+    Write-Host "Final Port    : $($FinalPrinter.PortName)"
+    Write-Host "Driver        : $($FinalPrinter.DriverName)"
+    Write-Host "Status        : $($FinalPrinter.PrinterStatus)"
+}
 
 Write-Host ""
-Write-Host "IMPORTANT: A submitted test page does not prove physical printing." -ForegroundColor Yellow
-Write-Host "Check whether the printer actually prints the page." -ForegroundColor Yellow
+Write-Host "LOG FILE:" -ForegroundColor Yellow
+Write-Host $LogPath -ForegroundColor Cyan
+
+Write-Host ""
+Write-Host "Physical printing must be verified on the printer." -ForegroundColor Yellow
+
+Write-Log "Repair process finished."
 
 Read-Host "Press Enter to exit"
