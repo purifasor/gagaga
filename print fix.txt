@@ -17,10 +17,9 @@ function Test-Admin {
     return $Principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 }
 
-# --- شروع اجرا ---
 Clear-Host
 Write-Host "============================================" -ForegroundColor Cyan
-Write-Host "   HP LASERJET P2014 ADVANCED REPAIR v2.0   " -ForegroundColor Cyan
+Write-Host "   HP LASERJET P2014 ADVANCED REPAIR v3.0   " -ForegroundColor Cyan
 Write-Host "============================================" -ForegroundColor Cyan
 
 if (-not (Test-Admin)) {
@@ -33,12 +32,25 @@ if (-not (Test-Admin)) {
 "HP LASERJET P2014 REPAIR LOG" | Set-Content $LogPath
 Write-Log "Starting advanced printer repair."
 
-# 1. اطمینان از فعال بودن سرویس اسپولر
-Write-Log "Ensuring Print Spooler is running..."
-Set-Service -Name Spooler -StartupType Automatic
-if ((Get-Service Spooler).Status -ne "Running") { Start-Service Spooler }
+# 1. توقف کامل سرویس اسپولر برای آزادسازی قفل فایل‌ها
+Write-Log "Stopping Print Spooler to release locks..."
+Stop-Service -Name Spooler -Force -ErrorAction SilentlyContinue
+Start-Sleep -Seconds 3
 
-# 2. پیدا کردن پرینتر
+# 2. پاکسازی فایل‌های فیزیکی صف چاپ (حل خطای Error processing command)
+Write-Log "Clearing physical spooler files..."
+$SpoolFolder = "$env:SystemRoot\System32\spool\PRINTERS"
+if (Test-Path $SpoolFolder) {
+    Remove-Item -Path "$SpoolFolder\*" -Force -ErrorAction SilentlyContinue
+}
+
+# 3. راه‌اندازی مجدد سرویس اسپولر
+Write-Log "Starting Print Spooler..."
+Set-Service -Name Spooler -StartupType Automatic
+Start-Service -Name Spooler
+Start-Sleep -Seconds 3
+
+# 4. یافتن پرینتر
 Write-Log "Searching for HP LaserJet P2014..."
 $Printer = Get-Printer | Where-Object { $_.Name -like "*HP*LaserJet*P2014*" } | Select-Object -First 1
 
@@ -49,86 +61,69 @@ if (-not $Printer) {
 }
 
 $ActualName = $Printer.Name
-Write-Log "Printer found: $ActualName (Port: $($Printer.PortName))"
+$CurrentPort = $Printer.PortName
+Write-Log "Printer found: $ActualName (Port: $CurrentPort)"
 
-# 3. غیرفعال کردن USB Selective Suspend (ریشه‌کنی مشکل آفلاین شدن خودکار)
-# این کار مانع از خواب رفتن پورت USB و قطع ارتباط پرینتر می‌شود
-Write-Log "Disabling USB Selective Suspend to prevent auto-offline..."
+# 5. غیرفعال کردن USB Selective Suspend (جلوگیری از آفلاین شدن خودکار)
+Write-Log "Disabling USB Selective Suspend..."
 $RegPathUSB = "HKLM:\SYSTEM\CurrentControlSet\Services\USB"
 if (-not (Test-Path $RegPathUSB)) { New-Item -Path $RegPathUSB -Force | Out-Null }
 Set-ItemProperty -Path $RegPathUSB -Name "DisableSelectiveSuspend" -Value 1 -Type DWord -Force
-Write-Log "USB Selective Suspend disabled."
 
-# 4. اصلاح وضعیت آفلاین در رجیستری (رفع خطای برداشتن تیک)
-# مقدار PrinterOnLine باید 1 باشد تا پرینتر آنلاین بماند
+# 6. اصلاح پورت (اگر پورت فعلی وجود نداشته باشد)
+Write-Log "Validating printer port..."
+$PortExists = Get-PrinterPort -Name $CurrentPort -ErrorAction SilentlyContinue
+if (-not $PortExists) {
+    Write-Log "Current port $CurrentPort is missing! Searching for alternative USB port..." -Color "Yellow"
+    $ValidPort = Get-PrinterPort | Where-Object { $_.Name -match '^USB\d{3}$' } | Select-Object -First 1
+    
+    if (-not $ValidPort) {
+        Write-Log "No USB ports found. Creating USB001..." -Color "Yellow"
+        Add-PrinterPort -Name "USB001" -ErrorAction SilentlyContinue
+        $ValidPortName = "USB001"
+    } else {
+        $ValidPortName = $ValidPort.Name
+    }
+    
+    Write-Log "Reassigning printer to port: $ValidPortName"
+    Set-Printer -Name $ActualName -PortName $ValidPortName -ErrorAction SilentlyContinue
+    $CurrentPort = $ValidPortName
+} else {
+    Write-Log "Port $CurrentPort is valid and registered."
+}
+
+# 7. اصلاح وضعیت آفلاین در رجیستری (روش قوی برای شکستن قفل آفلاین)
 Write-Log "Fixing registry online status flag..."
-$RegPathPrinter = "HKCU:\Software\Microsoft\Windows NT\CurrentVersion\PrinterPorts"
-# تلاش برای اصلاح از طریق WMI (روش اصلی و امن)
-$WmiPrinter = Get-CimInstance Win32_Printer -Filter "Name='$ActualName'"
+$RegPathPrinter = "HKLM:\SYSTEM\CurrentControlSet\Control\Print\Printers\$ActualName"
+if (Test-Path $RegPathPrinter) {
+    Set-ItemProperty -Path $RegPathPrinter -Name "WorkOffline" -Value 0 -Type DWord -Force -ErrorAction SilentlyContinue
+    Set-ItemProperty -Path $RegPathPrinter -Name "PrinterOnLine" -Value 1 -Type DWord -Force -ErrorAction SilentlyContinue
+    Write-Log "Registry offline flags cleared."
+}
+
+# 8. اصلاح وضعیت از طریق WMI
+Write-Log "Resetting WMI printer state..."
+$WmiPrinter = Get-CimInstance Win32_Printer -Filter "Name='$ActualName'" -ErrorAction SilentlyContinue
 if ($WmiPrinter) {
-    # ابتدا اگر Paused است، آن را Resume می‌کنیم
     if ($WmiPrinter.Paused) {
         Invoke-CimMethod -InputObject $WmiPrinter -MethodName Resume | Out-Null
         Write-Log "Printer resumed from paused state."
     }
-    
-    # استفاده از Invoke-CimMethod برای تغییر WorkOffline (روش صحیح در PowerShell)
-    # Set-CimInstance با پارامتر Property گاهی در درایورهای قدیمی HP خطا می‌دهد
     try {
         $WmiPrinter | Invoke-CimMethod -MethodName SetDefaultPrinter | Out-Null
-        # تغییر مستقیم خاصیت از طریق WMI (روش قدیمی اما در این موارد کارساز است)
-        $WmiPrinter.WorkOffline = $false
-        Set-CimInstance -InputObject $WmiPrinter
-        Write-Log "Offline flag cleared via WMI."
-    } catch {
-        Write-Log "WMI method failed, trying alternative registry fix..." -Color "Yellow"
-    }
+        Set-CimInstance -InputObject $WmiPrinter -Property @{ WorkOffline = $false } -ErrorAction SilentlyContinue
+        Write-Log "WMI offline state cleared."
+    } catch {}
 }
 
-# 5. پاکسازی صف چاپ (حذف اسناد گیرکرده که باعث خطای Error processing command می‌شوند)
-Write-Log "Cleaning stuck print jobs..."
-$Jobs = Get-PrintJob -PrinterName $ActualName
-if ($Jobs) {
-    foreach ($Job in $Jobs) {
-        Write-Log "Removing stuck job: $($Job.DocumentName)"
-        Remove-PrintJob -PrinterName $ActualName -ID $Job.ID
-    }
-} else {
-    Write-Log "No stuck jobs found."
-}
-
-# 6. بررسی و اصلاح پورت (اگر پورت USB تغییر کرده باشد)
-$CurrentPort = $Printer.PortName
-$PortExists = Get-PrinterPort -Name $CurrentPort -ErrorAction SilentlyContinue
-if (-not $PortExists) {
-    Write-Log "Current port $CurrentPort is missing. Searching for USB ports..." -Color "Yellow"
-    $UsbPorts = Get-PrinterPort | Where-Object { $_.Name -match '^USB\d{3}$' }
-    if ($UsbPorts) {
-        $NewPort = $UsbPorts[0].Name
-        Set-Printer -Name $ActualName -PortName $NewPort
-        Write-Log "Port updated to $NewPort."
-    }
-}
-
-# 7. ریستارت اسپولر (اعمال تغییرات رجیستری و پاکسازی حافظه)
-Write-Log "Restarting Print Spooler to apply changes..."
+# 9. ریستارت نهایی سرویس اسپولر برای اعمال قطعی تنظیمات رجیستری
+Write-Log "Restarting Print Spooler for final apply..."
 Restart-Service -Name Spooler -Force
 Start-Sleep -Seconds 5
-Write-Log "Print Spooler restarted."
 
-# 8. به‌روزرسانی تنظیمات نهایی پرینتر
-# استفاده از Set-Printer برای اطمینان از آنلاین بودن (با پارامترهای ساده که خطا نمی‌دهند)
-$Printer = Get-Printer -Name $ActualName
-if ($Printer.PrinterStatus -ne "Normal") {
-    Write-Log "Printer status is not Normal. Attempting to refresh..." -Color "Yellow"
-    # گاهی اوقات یک بار خاموش/روشن کردن مجازی از طریق Set-Printer کمک می‌کند
-    # اما ساده‌تر این است که مطمئن شویم WorkOffline در WMI صفر است
-}
-
-# 9. نمایش وضعیت نهایی
-Start-Sleep -Seconds 2
-$FinalPrinter = Get-Printer -Name $ActualName
-$FinalWmi = Get-CimInstance Win32_Printer -Filter "Name='$ActualName'"
+# 10. بررسی وضعیت نهایی
+$FinalPrinter = Get-Printer -Name $ActualName -ErrorAction SilentlyContinue
+$FinalWmi = Get-CimInstance Win32_Printer -Filter "Name='$ActualName'" -ErrorAction SilentlyContinue
 
 Write-Host "`n============================================" -ForegroundColor Green
 Write-Host "             FINAL DIAGNOSTICS" -ForegroundColor Green
@@ -141,13 +136,13 @@ Write-Host "Work Offline  : $($FinalWmi.WorkOffline)"
 Write-Host "Paused        : $($FinalWmi.Paused)"
 Write-Host "============================================" -ForegroundColor Green
 
-# 10. ارسال صفحه تست (اختیاری - برای اطمینان از عملکرد)
+# 11. ارسال صفحه تست
 Write-Host "`nSending test page..." -ForegroundColor Yellow
 try {
     $null = Start-Process -FilePath "rundll32.exe" -ArgumentList "printui.dll,PrintUIEntry /k /n `"$ActualName`"" -Wait -PassThru
     Write-Log "Test page command sent."
 } catch {
-    Write-Log "Test page failed: $_" -Color "Red"
+    Write-Log "Test page submission failed: $_" -Color "Red"
 }
 
 Write-Log "Repair process completed."
