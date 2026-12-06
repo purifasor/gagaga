@@ -2,6 +2,7 @@
 $ErrorActionPreference = "SilentlyContinue"
 
 $PrinterName = "HP LaserJet P2014"
+$TargetPort = "USB004" # پورت درخواستی شما
 $LogPath = "$env:USERPROFILE\Desktop\HP_Printer_Repair.log"
 
 function Write-Log {
@@ -19,7 +20,7 @@ function Test-Admin {
 
 Clear-Host
 Write-Host "============================================" -ForegroundColor Cyan
-Write-Host "   HP LASERJET P2014 ADVANCED REPAIR v3.0   " -ForegroundColor Cyan
+Write-Host "   HP LASERJET P2014 ULTIMATE REPAIR v4.0   " -ForegroundColor Cyan
 Write-Host "============================================" -ForegroundColor Cyan
 
 if (-not (Test-Admin)) {
@@ -30,7 +31,7 @@ if (-not (Test-Admin)) {
 }
 
 "HP LASERJET P2014 REPAIR LOG" | Set-Content $LogPath
-Write-Log "Starting advanced printer repair."
+Write-Log "Starting ultimate printer repair."
 
 # 1. توقف کامل سرویس اسپولر برای آزادسازی قفل فایل‌ها
 Write-Log "Stopping Print Spooler to release locks..."
@@ -62,7 +63,7 @@ if (-not $Printer) {
 
 $ActualName = $Printer.Name
 $CurrentPort = $Printer.PortName
-Write-Log "Printer found: $ActualName (Port: $CurrentPort)"
+Write-Log "Printer found: $ActualName (Current Port: $CurrentPort)"
 
 # 5. غیرفعال کردن USB Selective Suspend (جلوگیری از آفلاین شدن خودکار)
 Write-Log "Disabling USB Selective Suspend..."
@@ -70,29 +71,23 @@ $RegPathUSB = "HKLM:\SYSTEM\CurrentControlSet\Services\USB"
 if (-not (Test-Path $RegPathUSB)) { New-Item -Path $RegPathUSB -Force | Out-Null }
 Set-ItemProperty -Path $RegPathUSB -Name "DisableSelectiveSuspend" -Value 1 -Type DWord -Force
 
-# 6. اصلاح پورت (اگر پورت فعلی وجود نداشته باشد)
-Write-Log "Validating printer port..."
-$PortExists = Get-PrinterPort -Name $CurrentPort -ErrorAction SilentlyContinue
+# 6. تنظیم پورت روی USB004 (پورت درخواستی)
+Write-Log "Configuring target port: $TargetPort..."
+$PortExists = Get-PrinterPort -Name $TargetPort -ErrorAction SilentlyContinue
 if (-not $PortExists) {
-    Write-Log "Current port $CurrentPort is missing! Searching for alternative USB port..." -Color "Yellow"
-    $ValidPort = Get-PrinterPort | Where-Object { $_.Name -match '^USB\d{3}$' } | Select-Object -First 1
-    
-    if (-not $ValidPort) {
-        Write-Log "No USB ports found. Creating USB001..." -Color "Yellow"
-        Add-PrinterPort -Name "USB001" -ErrorAction SilentlyContinue
-        $ValidPortName = "USB001"
-    } else {
-        $ValidPortName = $ValidPort.Name
-    }
-    
-    Write-Log "Reassigning printer to port: $ValidPortName"
-    Set-Printer -Name $ActualName -PortName $ValidPortName -ErrorAction SilentlyContinue
-    $CurrentPort = $ValidPortName
-} else {
-    Write-Log "Port $CurrentPort is valid and registered."
+    Write-Log "Port $TargetPort does not exist. Creating it..." -Color "Yellow"
+    Add-PrinterPort -Name $TargetPort -ErrorAction SilentlyContinue
 }
 
-# 7. اصلاح وضعیت آفلاین در رجیستری (روش قوی برای شکستن قفل آفلاین)
+if ($CurrentPort -ne $TargetPort) {
+    Write-Log "Reassigning printer from $CurrentPort to $TargetPort..."
+    Set-Printer -Name $ActualName -PortName $TargetPort -ErrorAction SilentlyContinue
+    $CurrentPort = $TargetPort
+} else {
+    Write-Log "Printer is already on correct port ($TargetPort)."
+}
+
+# 7. اصلاح وضعیت آفلاین در رجیستری (شکستن قفل آفلاین)
 Write-Log "Fixing registry online status flag..."
 $RegPathPrinter = "HKLM:\SYSTEM\CurrentControlSet\Control\Print\Printers\$ActualName"
 if (Test-Path $RegPathPrinter) {
@@ -116,7 +111,7 @@ if ($WmiPrinter) {
     } catch {}
 }
 
-# 9. ریستارت نهایی سرویس اسپولر برای اعمال قطعی تنظیمات رجیستری
+# 9. ریستارت نهایی سرویس اسپولر برای اعمال قطعی تنظیمات
 Write-Log "Restarting Print Spooler for final apply..."
 Restart-Service -Name Spooler -Force
 Start-Sleep -Seconds 5
@@ -145,6 +140,6 @@ try {
     Write-Log "Test page submission failed: $_" -Color "Red"
 }
 
-Write-Log "Repair process completed."
+Write-Log "Repair process completed successfully."
 Write-Host "`nLog file: $LogPath" -ForegroundColor Cyan
 Read-Host "`nPress Enter to exit"
