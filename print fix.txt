@@ -1,1 +1,550 @@
-https://chatgpt.com/share/6b1a8434-20d0-83eb-99bd-f1c445b54ecc
+PS C:\Windows\system32>
+PS C:\Windows\system32> # =====================================================================
+PS C:\Windows\system32> # PROFESSOR PRINT SERVER - SAFE REPAIR V2
+PS C:\Windows\system32> # Target: 192.168.0.245
+PS C:\Windows\system32> # Windows PowerShell 5.1+
+PS C:\Windows\system32> # Run as Administrator
+PS C:\Windows\system32> #
+PS C:\Windows\system32> # Existing printer connections and permissions are preserved.
+PS C:\Windows\system32> # No password reset, domain removal, SMB1, or Guest access.
+PS C:\Windows\system32> # =====================================================================
+PS C:\Windows\system32>
+PS C:\Windows\system32> $ErrorActionPreference = 'Continue'
+PS C:\Windows\system32>
+PS C:\Windows\system32> $ServerIP = '192.168.0.245'
+PS C:\Windows\system32> $TimeStamp = Get-Date -Format 'yyyyMMdd_HHmmss'
+PS C:\Windows\system32>
+PS C:\Windows\system32> $BackupRoot = Join-Path $env:ProgramData 'Professor_PrintServer_Repair'
+PS C:\Windows\system32> $SessionDir = Join-Path $BackupRoot $TimeStamp
+PS C:\Windows\system32>
+PS C:\Windows\system32> $LogFile = Join-Path $SessionDir 'Repair.log'
+PS C:\Windows\system32> $PrinterBackup = Join-Path $SessionDir 'Printers_Backup.csv'
+PS C:\Windows\system32> $ShareBackup = Join-Path $SessionDir 'Shares_Backup.csv'
+PS C:\Windows\system32> $FirewallBackup = Join-Path $SessionDir 'Firewall_Backup.wfw'
+PS C:\Windows\system32>
+PS C:\Windows\system32> $TranscriptStarted = $false
+PS C:\Windows\system32> $RepairErrors = 0
+PS C:\Windows\system32>
+PS C:\Windows\system32> New-Item -Path $SessionDir -ItemType Directory -Force | Out-Null
+PS C:\Windows\system32>
+PS C:\Windows\system32> function Write-Status {
+>>     param(
+>>         [string]$Message,
+>>         [string]$Color = 'White'
+>>     )
+>>
+>>     Write-Host "[$(Get-Date -Format 'HH:mm:ss')] $Message" -ForegroundColor $Color
+>> }
+PS C:\Windows\system32>
+PS C:\Windows\system32> function Invoke-SafeCheck {
+>>     param(
+>>         [string]$Name,
+>>         [scriptblock]$Action
+>>     )
+>>
+>>     Write-Status "CHECK: $Name" Cyan
+>>
+>>     try {
+>>         & $Action
+>>     }
+>>     catch {
+>>         $script:RepairErrors++
+>>         Write-Status "ERROR: $Name" Red
+>>         Write-Status $_.Exception.Message Red
+>>     }
+>> }
+PS C:\Windows\system32>
+PS C:\Windows\system32> try {
+>>
+>>     # ---------------------------------------------------------------
+>>     # 1. START LOGGING
+>>     # ---------------------------------------------------------------
+>>
+>>     Start-Transcript -Path $LogFile -Force -ErrorAction Stop
+>>     $TranscriptStarted = $true
+>>
+>>     Write-Host ''
+>>     Write-Host '============================================' -ForegroundColor Cyan
+>>     Write-Host ' PROFESSOR PRINT SERVER REPAIR V2' -ForegroundColor Cyan
+>>     Write-Host '============================================' -ForegroundColor Cyan
+>>
+>>     # ---------------------------------------------------------------
+>>     # 2. ADMINISTRATOR CHECK
+>>     # ---------------------------------------------------------------
+>>
+>>     $Identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+>>
+>>     $Principal = New-Object Security.Principal.WindowsPrincipal($Identity)
+>>
+>>     $IsAdmin = $Principal.IsInRole(
+>>         [Security.Principal.WindowsBuiltInRole]::Administrator
+>>     )
+>>
+>>     if (-not $IsAdmin) {
+>>         throw 'Run PowerShell as Administrator.'
+>>     }
+>>
+>>     Write-Status 'Administrator access confirmed.' Green
+>>
+>>     # ---------------------------------------------------------------
+>>     # 3. SYSTEM INFORMATION
+>>     # ---------------------------------------------------------------
+>>
+>>     $Computer = Get-CimInstance Win32_ComputerSystem -ErrorAction Stop
+>>
+>>     Write-Status "Computer Name: $($Computer.Name)" Green
+>>     Write-Status "Domain: $($Computer.Domain)" Green
+>>     Write-Status "Domain Joined: $($Computer.PartOfDomain)" Green
+>>
+>>     $LocalIP = @(
+>>         Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue |
+>>         Where-Object {
+>>             $_.IPAddress -notlike '127.*' -and
+>>             $_.IPAddress -notlike '169.254.*'
+>>         }
+>>     )
+>>
+>>     Write-Status 'Current IP configuration:' Cyan
+>>
+>>     $LocalIP |
+>>         Select-Object InterfaceAlias,IPAddress,PrefixLength |
+>>         Format-Table -AutoSize
+>>
+>>     if (-not ($LocalIP | Where-Object {
+>>         $_.IPAddress -eq $ServerIP
+>>     })) {
+>>         Write-Status "WARNING: This machine does not have IP $ServerIP" Yellow
+>>         Write-Status 'No network address will be changed.' Yellow
+>>     }
+>>
+>>     # ---------------------------------------------------------------
+>>     # 4. BACKUP PRINTERS
+>>     # ---------------------------------------------------------------
+>>
+>>     Invoke-SafeCheck -Name 'Printer Backup' -Action {
+>>
+>>         $Printers = @(Get-Printer -ErrorAction Stop)
+>>
+>>         $Printers |
+>>             Select-Object Name,ShareName,Shared,DriverName,PortName,
+>>                 Published,PermissionSDDL |
+>>             Export-Csv -Path $PrinterBackup `
+>>                 -NoTypeInformation -Encoding UTF8
+>>
+>>         Write-Status "Printers backed up: $($Printers.Count)" Green
+>>     }
+>>
+>>     # ---------------------------------------------------------------
+>>     # 5. BACKUP SHARES
+>>     # ---------------------------------------------------------------
+>>
+>>     Invoke-SafeCheck -Name 'SMB Share Backup' -Action {
+>>
+>>         Get-SmbShare -ErrorAction Stop |
+>>             Select-Object Name,Path,Description,ShareState,Special |
+>>             Export-Csv -Path $ShareBackup `
+>>                 -NoTypeInformation -Encoding UTF8
+>>
+>>         Write-Status 'SMB share backup completed.' Green
+>>     }
+>>
+>>     # ---------------------------------------------------------------
+>>     # 6. BACKUP FIREWALL
+>>     # ---------------------------------------------------------------
+>>
+>>     Invoke-SafeCheck -Name 'Firewall Backup' -Action {
+>>
+>>         & netsh.exe advfirewall export "$FirewallBackup" | Out-Null
+>>
+>>         if ($LASTEXITCODE -eq 0) {
+>>             Write-Status 'Firewall backup completed.' Green
+>>         }
+>>         else {
+>>             Write-Status 'Firewall export returned an error.' Yellow
+>>         }
+>>     }
+>>
+>>     # ---------------------------------------------------------------
+>>     # 7. PRINT SPOOLER AND SERVER SERVICES
+>>     # ---------------------------------------------------------------
+>>
+>>     foreach ($ServiceName in @('Spooler','LanmanServer')) {
+>>
+>>         Invoke-SafeCheck -Name "Service $ServiceName" -Action {
+>>
+>>             $Service = Get-Service -Name $ServiceName -ErrorAction Stop
+>>
+>>             if ($Service.StartType -ne 'Automatic') {
+>>
+>>                 Set-Service -Name $ServiceName `
+>>                     -StartupType Automatic -ErrorAction Stop
+>>
+>>                 Write-Status "$ServiceName startup set to Automatic." Green
+>>             }
+>>
+>>             if ($Service.Status -ne 'Running') {
+>>
+>>                 Start-Service -Name $ServiceName -ErrorAction Stop
+>>
+>>                 Write-Status "$ServiceName started." Green
+>>             }
+>>             else {
+>>                 Write-Status "$ServiceName already running." Green
+>>             }
+>>         }
+>>     }
+>>
+>>     # ---------------------------------------------------------------
+>>     # 8. SMB2/SMB3 CONFIGURATION
+>>     # ---------------------------------------------------------------
+>>
+>>     Invoke-SafeCheck -Name 'SMB Protocol Configuration' -Action {
+>>
+>>         $SMB = Get-SmbServerConfiguration -ErrorAction Stop
+>>
+>>         Write-Status "SMB1: $($SMB.EnableSMB1Protocol)" Yellow
+>>         Write-Status "SMB2/3: $($SMB.EnableSMB2Protocol)" Green
+>>
+>>         if (-not $SMB.EnableSMB2Protocol) {
+>>
+>>             Set-SmbServerConfiguration `
+>>                 -EnableSMB2Protocol $true `
+>>                 -Force `
+>>                 -ErrorAction Stop
+>>
+>>             Write-Status 'SMB2/3 enabled.' Green
+>>         }
+>>
+>>         Write-Status 'SMB1 was not modified.' Green
+>>     }
+>>
+>>     # ---------------------------------------------------------------
+>>     # 9. FIREWALL - ENABLE EXISTING SMB INBOUND RULES
+>>     # ---------------------------------------------------------------
+>>
+>>     Invoke-SafeCheck -Name 'SMB Firewall Rules' -Action {
+>>
+>>         $Rules = @(
+>>             Get-NetFirewallRule -ErrorAction Stop |
+>>             Where-Object {
+>>                 $_.Name -like 'FPS-SMB-In-TCP*' -and
+>>                 $_.Direction -eq 'Inbound' -and
+>>                 $_.Action -eq 'Allow'
+>>             }
+>>         )
+>>
+>>         if ($Rules.Count -eq 0) {
+>>
+>>             Write-Status 'SMB inbound firewall rule not found.' Yellow
+>>         }
+>>
+>>         foreach ($Rule in $Rules) {
+>>
+>>             if ($Rule.Enabled -ne 'True') {
+>>
+>>                 Enable-NetFirewallRule `
+>>                     -InputObject $Rule `
+>>                     -ErrorAction Stop
+>>
+>>                 Write-Status "Enabled: $($Rule.Name)" Green
+>>             }
+>>             else {
+>>                 Write-Status "Already enabled: $($Rule.Name)" Green
+>>             }
+>>         }
+>>
+>>         Write-Status 'Existing firewall profile restrictions preserved.' Green
+>>     }
+>>
+>>     # ---------------------------------------------------------------
+>>     # 10. DOMAIN SECURE CHANNEL
+>>     # ---------------------------------------------------------------
+>>
+>>     if ($Computer.PartOfDomain) {
+>>
+>>         Invoke-SafeCheck -Name 'Domain Secure Channel' -Action {
+>>
+>>             Write-Status "Verifying domain: $($Computer.Domain)" Cyan
+>>
+>>             $DomainResult = & nltest.exe "/sc_verify:$($Computer.Domain)" 2>&1
+>>
+>>             $DomainResult | ForEach-Object {
+>>                 Write-Host $_
+>>             }
+>>
+>>             if ($LASTEXITCODE -eq 0) {
+>>                 Write-Status 'Domain secure channel is healthy.' Green
+>>             }
+>>             else {
+>>                 Write-Status 'Domain secure channel verification failed.' Red
+>>                 Write-Status 'No domain trust changes were performed.' Yellow
+>>             }
+>>
+>>             Write-Status 'Domain controller discovery:' Cyan
+>>
+>>             & nltest.exe "/dsgetdc:$($Computer.Domain)"
+>>         }
+>>     }
+>>     else {
+>>         Write-Status 'Computer is not joined to a domain.' Red
+>>     }
+>>
+>>     # ---------------------------------------------------------------
+>>     # 11. LOCAL PORT CHECKS
+>>     # ---------------------------------------------------------------
+>>
+>>     foreach ($Port in @(135,445)) {
+>>
+>>         Invoke-SafeCheck -Name "Local TCP Port ${Port}" -Action {
+>>
+>>             $Result = Test-NetConnection `
+>>                 -ComputerName '127.0.0.1' `
+>>                 -Port $Port `
+>>                 -WarningAction SilentlyContinue
+>>
+>>             if ($Result.TcpTestSucceeded) {
+>>                 Write-Status "TCP Port ${Port}: OPEN" Green
+>>             }
+>>             else {
+>>                 Write-Status "TCP Port ${Port}: NOT ACCESSIBLE" Red
+>>             }
+>>         }
+>>     }
+>>
+>>     # ---------------------------------------------------------------
+>>     # 12. TARGET SERVER PORT CHECKS
+>>     # ---------------------------------------------------------------
+>>
+>>     foreach ($Port in @(135,445)) {
+>>
+>>         Invoke-SafeCheck -Name "Target Port ${Port}" -Action {
+>>
+>>             $Result = Test-NetConnection `
+>>                 -ComputerName $ServerIP `
+>>                 -Port $Port `
+>>                 -WarningAction SilentlyContinue
+>>
+>>             if ($Result.TcpTestSucceeded) {
+>>                 Write-Status "SERVER ${ServerIP} PORT ${Port}: OPEN" Green
+>>             }
+>>             else {
+>>                 Write-Status "SERVER ${ServerIP} PORT ${Port}: CLOSED" Red
+>>             }
+>>         }
+>>     }
+>>
+>>     # ---------------------------------------------------------------
+>>     # 13. SHARED PRINTER DIAGNOSTICS
+>>     # ---------------------------------------------------------------
+>>
+>>     Invoke-SafeCheck -Name 'Shared Printer Inspection' -Action {
+>>
+>>         $Printers = @(Get-Printer -ErrorAction Stop)
+>>
+>>         Write-Host ''
+>>         Write-Host '========== INSTALLED PRINTERS ==========' -ForegroundColor Cyan
+>>
+>>         foreach ($Printer in $Printers) {
+>>
+>>             Write-Host ''
+>>             Write-Status "Name: $($Printer.Name)" Yellow
+>>             Write-Status "Shared: $($Printer.Shared)" White
+>>             Write-Status "Share: $($Printer.ShareName)" White
+>>             Write-Status "Driver: $($Printer.DriverName)" White
+>>             Write-Status "Port: $($Printer.PortName)" White
+>>
+>>             if ($Printer.Shared -and $Printer.ShareName) {
+>>
+>>                 Write-Status `
+>>                     "UNC: \\$($Computer.Name)\$($Printer.ShareName)" Green
+>>             }
+>>
+>>             if ($Printer.PermissionSDDL) {
+>>
+>>                 Write-Status 'Printer security descriptor available.' Green
+>>
+>>                 $AclFile = Join-Path $SessionDir (
+>>                     'ACL_' + [guid]::NewGuid().ToString() + '.txt'
+>>                 )
+>>
+>>                 $Printer.PermissionSDDL |
+>>                     Out-File -FilePath $AclFile -Encoding UTF8
+>>             }
+>>             else {
+>>                 Write-Status 'Printer security descriptor unavailable.' Yellow
+>>             }
+>>         }
+>>     }
+>>
+>>     # ---------------------------------------------------------------
+>>     # 14. SMB SHARE INSPECTION
+>>     # ---------------------------------------------------------------
+>>
+>>     Invoke-SafeCheck -Name 'SMB Share Inspection' -Action {
+>>
+>>         Get-SmbShare -ErrorAction Stop |
+>>             Format-Table Name,Path,Description,ShareState -AutoSize
+>>     }
+>>
+>>     # ---------------------------------------------------------------
+>>     # 15. PRINT SERVICE EVENT LOGS
+>>     # ---------------------------------------------------------------
+>>
+>>     foreach ($EventLog in @(
+>>         'Microsoft-Windows-PrintService/Admin',
+>>         'Microsoft-Windows-PrintService/Operational'
+>>     )) {
+>>
+>>         Invoke-SafeCheck -Name "Event Log: $EventLog" -Action {
+>>
+>>             $LogInfo = Get-WinEvent -ListLog $EventLog -ErrorAction Stop
+>>
+>>             if ($LogInfo.IsEnabled) {
+>>
+>>                 $Events = @(
+>>                     Get-WinEvent -FilterHashtable @{
+>>                         LogName = $EventLog
+>>                         StartTime = (Get-Date).AddDays(-2)
+>>                     } -MaxEvents 30 -ErrorAction SilentlyContinue
+>>                 )
+>>
+>>                 if ($Events.Count -gt 0) {
+>>
+>>                     $EventFile = Join-Path $SessionDir (
+>>                         ($EventLog -replace '[\\/:*?"<>|]','_') + '.txt'
+>>                     )
+>>
+>>                     $Events |
+>>                         Select-Object TimeCreated,Id,LevelDisplayName,Message |
+>>                         Format-List |
+>>                         Out-File -FilePath $EventFile -Encoding UTF8
+>>
+>>                     Write-Status "Events saved: $EventFile" Green
+>>                 }
+>>             }
+>>             else {
+>>                 Write-Status 'Event log is disabled; it was not enabled.' Yellow
+>>             }
+>>         }
+>>     }
+>>
+>>     # ---------------------------------------------------------------
+>>     # 16. FINAL DIAGNOSTICS
+>>     # ---------------------------------------------------------------
+>>
+>>     Write-Host ''
+>>     Write-Host '============================================' -ForegroundColor Cyan
+>>     Write-Host '             FINAL REPORT' -ForegroundColor Cyan
+>>     Write-Host '============================================' -ForegroundColor Cyan
+>>
+>>     Write-Status "Computer: $($Computer.Name)" Green
+>>     Write-Status "Domain: $($Computer.Domain)" Green
+>>     Write-Status "Target IP: $ServerIP" Green
+>>     Write-Status "Errors recorded: $RepairErrors" Yellow
+>>
+>>     Write-Status "Backup folder: $SessionDir" Green
+>>     Write-Status "Log: $LogFile" Green
+>>
+>>     Write-Host ''
+>>     Write-Status 'No existing printer connections were removed.' Green
+>>     Write-Status 'No printer shares were deleted.' Green
+>>     Write-Status 'No passwords were changed.' Green
+>>     Write-Status 'No printer ACLs were overwritten.' Green
+>>     Write-Status 'No domain trust settings were modified.' Green
+>>     Write-Status 'No SMB1 or Guest access was enabled.' Green
+>>
+>>     Write-Host ''
+>>     Write-Host 'DIAGNOSTICS COMPLETED.' -ForegroundColor Green
+>>
+>> }
+>> catch {
+>>
+>>     $RepairErrors++
+>>
+>>     Write-Status 'CRITICAL SCRIPT ERROR:' Red
+>>     Write-Status $_.Exception.Message Red
+>>
+>>     Write-Status "Line: $($_.InvocationInfo.ScriptLineNumber)" Red
+>> }
+Transcript started, output file is C:\ProgramData\Professor_PrintServer_Repair\20261210_141854\Repair.log
+
+============================================
+ PROFESSOR PRINT SERVER REPAIR V2
+============================================
+[14:18:58] Administrator access confirmed.
+[14:18:58] Computer Name: ASNAD4
+[14:18:58] Domain: samen.local                                                                                          [14:18:58] Domain Joined: True                                                                                          [14:19:00] Current IP configuration:                                                                                                                                                                                                            InterfaceAlias IPAddress     PrefixLength                                                                               -------------- ---------     ------------                                                                               Ethernet       192.168.0.245           24                                                                                                                                                                                                                                                                                                                               [14:19:00] CHECK: Printer Backup                                                                                        [14:19:01] Printers backed up: 16                                                                                       [14:19:01] CHECK: SMB Share Backup                                                                                      [14:19:02] SMB share backup completed.                                                                                  [14:19:02] CHECK: Firewall Backup                                                                                       [14:19:02] Firewall backup completed.                                                                                   [14:19:02] CHECK: Service Spooler                                                                                       [14:19:02] Spooler already running.                                                                                     [14:19:02] CHECK: Service LanmanServer                                                                                  [14:19:02] LanmanServer already running.                                                                                [14:19:02] CHECK: SMB Protocol Configuration                                                                            [14:19:03] SMB1: False                                                                                                  [14:19:03] SMB2/3: True                                                                                                 [14:19:03] SMB1 was not modified.                                                                                       [14:19:03] CHECK: SMB Firewall Rules                                                                                    [14:19:06] Already enabled: FPS-SMB-In-TCP-NoScope                                                                      [14:19:06] Already enabled: FPS-SMB-In-TCP                                                                              [14:19:06] Existing firewall profile restrictions preserved.                                                            [14:19:06] CHECK: Domain Secure Channel                                                                                 [14:19:06] Verifying domain: samen.local                                                                                Flags: b0 HAS_IP  HAS_TIMESERV                                                                                          Trusted DC Name \\DC.samen.local                                                                                        Trusted DC Connection Status Status = 0 0x0 NERR_Success                                                                Trust Verification Status = 0 0x0 NERR_Success                                                                          The command completed successfully                                                                                      [14:19:06] Domain secure channel is healthy.                                                                            [14:19:06] Domain controller discovery:                                                                                            DC: \\DC.samen.local                                                                                               Address: \\192.168.0.253                                                                                               Dom Guid: 941715da-1898-4f82-b6e5-ad341589fde7                                                                          Dom Name: samen.local                                                                                                Forest Name: samen.local                                                                                               Dc Site Name: Default-First-Site-Name                                                                                  Our Site Name: Default-First-Site-Name                                                                                          Flags: PDC GC DS LDAP KDC TIMESERV WRITABLE DNS_DC DNS_DOMAIN DNS_FOREST CLOSE_SITE FULL_SECRET WS DS_8 DS_9 DS_10                                                                                                                      The command completed successfully                                                                                      [14:19:06] CHECK: Local TCP Port 135                                                                                    [14:19:10] TCP Port 135: OPEN                                                                                           [14:19:10] CHECK: Local TCP Port 445                                                                                    [14:19:11] TCP Port 445: OPEN                                                                                           [14:19:11] CHECK: Target Port 135                                                                                       [14:19:16] SERVER 192.168.0.245 PORT 135: OPEN                                                                          [14:19:16] CHECK: Target Port 445                                                                                       [14:19:21] SERVER 192.168.0.245 PORT 445: OPEN                                                                          [14:19:21] CHECK: Shared Printer Inspection                                                                                                                                                                                                     ========== INSTALLED PRINTERS ==========                                                                                                                                                                                                        [14:19:21] Name: Wondershare PDFelement                                                                                 [14:19:21] Shared: False                                                                                                [14:19:21] Share:                                                                                                       [14:19:21] Driver: Wondershare PDFelement                                                                               [14:19:21] Port: FILE:                                                                                                  [14:19:21] Printer security descriptor unavailable.                                                                                                                                                                                             [14:19:21] Name: SHARP AR-M256 PPD                                                                                      [14:19:21] Shared: False                                                                                                [14:19:21] Share: SHARP AR-M256 PPD                                                                                     [14:19:21] Driver: SHARP AR-M256 PPD                                                                                    [14:19:21] Port: LPT1:                                                                                                  [14:19:21] Printer security descriptor unavailable.                                                                                                                                                                                             [14:19:21] Name: SHARP AR-M256 PCL6_T1 (Copy 3)                                                                         [14:19:21] Shared: False                                                                                                [14:19:21] Share: SHARP AR-M256 PCL6_T1 (Copy 3)                                                                        [14:19:21] Driver: SHARP AR-M256 PCL6_T1                                                                                [14:19:21] Port: LPT1:                                                                                                  [14:19:21] Printer security descriptor unavailable.                                                                                                                                                                                             [14:19:21] Name: SHARP                                                                                                  [14:19:21] Shared: True                                                                                                 [14:19:21] Share: SHARP ASNAD4                                                                                          [14:19:21] Driver: SHARP AR-M256 T1                                                                                     [14:19:21] Port: USB001                                                                                                 [14:19:21] UNC: \\ASNAD4\SHARP ASNAD4                                                                                   [14:19:21] Printer security descriptor unavailable.                                                                                                                                                                                             [14:19:21] Name: Send To OneNote 2010                                                                                   [14:19:21] Shared: False                                                                                                [14:19:21] Share:                                                                                                       [14:19:21] Driver: Send To Microsoft OneNote 2010 Driver                                                                [14:19:21] Port: nul:                                                                                                   [14:19:21] Printer security descriptor unavailable.                                                                                                                                                                                             [14:19:21] Name: OneNote                                                                                                [14:19:21] Shared: False                                                                                                [14:19:21] Share:                                                                                                       [14:19:21] Driver: Microsoft Software Printer Driver                                                                    [14:19:21] Port: Microsoft.Office.OneNote_16001.12624.20212.0_x64__8wekyb3d8bbwe_microsoft.onenoteim_S-1-5-21-1395770284-2714216917-1165193074-1247                                                                                             [14:19:21] Printer security descriptor unavailable.                                                                                                                                                                                             [14:19:21] Name: RustDesk Printer                                                                                       [14:19:21] Shared: False                                                                                                [14:19:21] Share:                                                                                                       [14:19:21] Driver: RustDesk v4 Printer Driver                                                                           [14:19:21] Port: RustDesk Printer                                                                                       [14:19:21] Printer security descriptor unavailable.                                                                                                                                                                                             [14:19:21] Name: Microsoft XPS Document Writer                                                                          [14:19:21] Shared: False                                                                                                [14:19:21] Share:                                                                                                       [14:19:21] Driver: Microsoft XPS Document Writer v4                                                                     [14:19:21] Port: PORTPROMPT:                                                                                            [14:19:21] Printer security descriptor unavailable.                                                                                                                                                                                             [14:19:21] Name: Microsoft Print to PDF                                                                                 [14:19:21] Shared: False                                                                                                [14:19:21] Share:                                                                                                       [14:19:21] Driver: Microsoft Print To PDF                                                                               [14:19:21] Port: PORTPROMPT:                                                                                            [14:19:21] Printer security descriptor unavailable.                                                                                                                                                                                             [14:19:21] Name: HPlaserjet 1320n                                                                                       [14:19:21] Shared: True                                                                                                 [14:19:21] Share: HPlaserjet 1320n                                                                                      [14:19:21] Driver: HP Universal Printing PCL 5                                                                          [14:19:21] Port: USB004                                                                                                 [14:19:21] UNC: \\ASNAD4\HPlaserjet 1320n                                                                               [14:19:21] Printer security descriptor unavailable.                                                                                                                                                                                             [14:19:21] Name: HP Universal Printing PCL 6                                                                            [14:19:21] Shared: False                                                                                                [14:19:21] Share: HP Universal Printing PCL 6                                                                           [14:19:21] Driver: HP Universal Printing PCL 6                                                                          [14:19:21] Port: USB002                                                                                                 [14:19:21] Printer security descriptor unavailable.                                                                                                                                                                                             [14:19:21] Name: HP Universal Printing PCL 5                                                                            [14:19:21] Shared: False                                                                                                [14:19:21] Share:                                                                                                       [14:19:21] Driver: HP Universal Printing PCL 5                                                                          [14:19:21] Port: LPT1:                                                                                                  [14:19:21] Printer security descriptor unavailable.                                                                                                                                                                                             [14:19:21] Name: HP LaserJet 400 M401dn (96A4C6)                                                                        [14:19:21] Shared: False                                                                                                [14:19:21] Share:                                                                                                       [14:19:21] Driver: Microsoft IPP Class Driver                                                                           [14:19:21] Port: WSD-4de6c086-81ab-498b-813a-4cbaadc58a89                                                               [14:19:21] Printer security descriptor unavailable.                                                                                                                                                                                             [14:19:21] Name: Fax                                                                                                    [14:19:21] Shared: False                                                                                                [14:19:21] Share:                                                                                                       [14:19:21] Driver: Microsoft Shared Fax Driver                                                                          [14:19:21] Port: SHRFAX:                                                                                                [14:19:21] Printer security descriptor unavailable.                                                                                                                                                                                             [14:19:21] Name: dorsandesk Printer                                                                                     [14:19:21] Shared: False                                                                                                [14:19:21] Share:                                                                                                       [14:19:21] Driver: DorsanDesk v4 Printer Driver                                                                         [14:19:21] Port: dorsandesk Printer                                                                                     [14:19:21] Printer security descriptor unavailable.                                                                                                                                                                                             [14:19:21] Name: \\192.168.0.134\HP Universal Printing PCL 5                                                            [14:19:21] Shared: True                                                                                                 [14:19:21] Share: HP laserjet 1320n
+[14:19:21] Driver: HP Universal Printing PCL 5
+[14:19:21] Port: USB001
+[14:19:21] UNC: \\ASNAD4\HP laserjet 1320n
+[14:19:21] Printer security descriptor unavailable.
+[14:19:21] CHECK: SMB Share Inspection
+
+Name             Path                              Description      ShareState
+----             ----                              -----------      ----------
+ADMIN$           C:\Windows                        Remote Admin         Online
+C$               C:\                               Default share        Online
+D$               D:\                               Default share        Online
+HPlaserjet 1320n HPlaserjet 1320n,LocalsplOnly     HPlaserjet 1320n     Online
+IPC$                                               Remote IPC           Online
+print$           C:\Windows\system32\spool\drivers Printer Drivers      Online
+SHARP ASNAD4     SHARP,LocalsplOnly                SHARP                Online
+Users            C:\Users                                               Online
+
+
+[14:19:21] CHECK: Event Log: Microsoft-Windows-PrintService/Admin
+[14:19:22] CHECK: Event Log: Microsoft-Windows-PrintService/Operational
+[14:19:22] Event log is disabled; it was not enabled.
+
+============================================
+             FINAL REPORT
+============================================
+[14:19:22] Computer: ASNAD4
+[14:19:22] Domain: samen.local
+[14:19:22] Target IP: 192.168.0.245
+[14:19:22] Errors recorded: 0
+[14:19:22] Backup folder: C:\ProgramData\Professor_PrintServer_Repair\20261210_141854
+[14:19:22] Log: C:\ProgramData\Professor_PrintServer_Repair\20261210_141854\Repair.log
+
+[14:19:22] No existing printer connections were removed.
+[14:19:22] No printer shares were deleted.
+[14:19:22] No passwords were changed.
+[14:19:22] No printer ACLs were overwritten.
+[14:19:22] No domain trust settings were modified.
+[14:19:22] No SMB1 or Guest access was enabled.
+
+DIAGNOSTICS COMPLETED.
+PS C:\Windows\system32> finally {
+>>
+>>     if ($TranscriptStarted) {
+>>
+>>         Stop-Transcript -ErrorAction SilentlyContinue
+>>     }
+>>
+>>     Write-Host ''
+>>     Write-Host '============================================' -ForegroundColor Cyan
+>>     Write-Host ' SCRIPT EXECUTION FINISHED' -ForegroundColor Green
+>>     Write-Host '============================================' -ForegroundColor Cyan
+>>
+>>     Write-Host "Report location: $SessionDir" -ForegroundColor Cyan
+>> }
+finally : The term 'finally' is not recognized as the name of a cmdlet, function, script file, or operable program.
+Check the spelling of the name, or if a path was included, verify that the path is correct and try again.
+At line:1 char:1
++ finally {
++ ~~~~~~~
+    + CategoryInfo          : ObjectNotFound: (finally:String) [], CommandNotFoundException
+    + FullyQualifiedErrorId : CommandNotFoundException
+
+PS C:\Windows\system32> Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force
+PS C:\Windows\system32> & "$env:USERPROFILE\Desktop\Professor_PrintServer_Repair.ps1"
+& : The term 'C:\Users\asnad4\Desktop\Professor_PrintServer_Repair.ps1' is not recognized as the name of a cmdlet,
+function, script file, or operable program. Check the spelling of the name, or if a path was included, verify that the
+path is correct and try again.
+At line:1 char:3
++ & "$env:USERPROFILE\Desktop\Professor_PrintServer_Repair.ps1"
++   ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : ObjectNotFound: (C:\Users\asnad4...rver_Repair.ps1:String) [], CommandNotFoundException
+    + FullyQualifiedErrorId : CommandNotFoundException
+
+PS C:\Windows\system32>
