@@ -1,422 +1,482 @@
 
 # =====================================================================
-# PROFESSOR - SAFE WINDOWS PRINT SERVER REPAIR
-# Target Server: 192.168.0.245
+# PROFESSOR PRINT SERVER - SAFE REPAIR V2
+# Target: 192.168.0.245
 # Windows PowerShell 5.1+
 # Run as Administrator
 #
-# SAFE MODE:
-# - Does NOT remove existing printer connections
-# - Does NOT delete printer shares
-# - Does NOT reset passwords
-# - Does NOT disable SMB security
-# - Does NOT enable SMB1 or Guest access
-# - Does NOT overwrite existing printer permissions
-# - Does NOT restart a running Print Spooler
+# Existing printer connections and permissions are preserved.
+# No password reset, domain removal, SMB1, or Guest access.
 # =====================================================================
 
 $ErrorActionPreference = 'Continue'
+
 $ServerIP = '192.168.0.245'
 $TimeStamp = Get-Date -Format 'yyyyMMdd_HHmmss'
-$BackupRoot = Join-Path $env:ProgramData "Professor_PrintServer_Repair"
-$SessionDir = Join-Path $BackupRoot $TimeStamp
 
-New-Item -ItemType Directory -Path $SessionDir -Force | Out-Null
+$BackupRoot = Join-Path $env:ProgramData 'Professor_PrintServer_Repair'
+$SessionDir = Join-Path $BackupRoot $TimeStamp
 
 $LogFile = Join-Path $SessionDir 'Repair.log'
 $PrinterBackup = Join-Path $SessionDir 'Printers_Backup.csv'
-$FirewallBackup = Join-Path $SessionDir 'Firewall_Backup.wfw'
 $ShareBackup = Join-Path $SessionDir 'Shares_Backup.csv'
+$FirewallBackup = Join-Path $SessionDir 'Firewall_Backup.wfw'
 
-Start-Transcript -Path $LogFile -Force
+$TranscriptStarted = $false
+$RepairErrors = 0
+
+New-Item -Path $SessionDir -ItemType Directory -Force | Out-Null
 
 function Write-Status {
     param(
         [string]$Message,
         [string]$Color = 'White'
     )
+
     Write-Host "[$(Get-Date -Format 'HH:mm:ss')] $Message" -ForegroundColor $Color
 }
 
-function Invoke-SafeRepair {
+function Invoke-SafeCheck {
     param(
         [string]$Name,
         [scriptblock]$Action
     )
 
+    Write-Status "CHECK: $Name" Cyan
+
     try {
-        Write-Status "CHECK: $Name" Cyan
         & $Action
     }
     catch {
-        Write-Status "FAILED: $Name - $($_.Exception.Message)" Red
+        $script:RepairErrors++
+        Write-Status "ERROR: $Name" Red
+        Write-Status $_.Exception.Message Red
     }
 }
 
 try {
+
     # ---------------------------------------------------------------
-    # 1. ADMINISTRATOR CHECK
+    # 1. START LOGGING
+    # ---------------------------------------------------------------
+
+    Start-Transcript -Path $LogFile -Force -ErrorAction Stop
+    $TranscriptStarted = $true
+
+    Write-Host ''
+    Write-Host '============================================' -ForegroundColor Cyan
+    Write-Host ' PROFESSOR PRINT SERVER REPAIR V2' -ForegroundColor Cyan
+    Write-Host '============================================' -ForegroundColor Cyan
+
+    # ---------------------------------------------------------------
+    # 2. ADMINISTRATOR CHECK
     # ---------------------------------------------------------------
 
     $Identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+
     $Principal = New-Object Security.Principal.WindowsPrincipal($Identity)
 
-    if (-not $Principal.IsInRole(
+    $IsAdmin = $Principal.IsInRole(
         [Security.Principal.WindowsBuiltInRole]::Administrator
-    )) {
-        throw 'PowerShell must run as Administrator.'
+    )
+
+    if (-not $IsAdmin) {
+        throw 'Run PowerShell as Administrator.'
     }
 
-    Write-Status 'Administrator privileges confirmed.' Green
+    Write-Status 'Administrator access confirmed.' Green
 
     # ---------------------------------------------------------------
-    # 2. SYSTEM INFORMATION
+    # 3. SYSTEM INFORMATION
     # ---------------------------------------------------------------
 
-    $Computer = Get-CimInstance Win32_ComputerSystem
+    $Computer = Get-CimInstance Win32_ComputerSystem -ErrorAction Stop
 
-    Write-Status "Computer: $($Computer.Name)" Yellow
-    Write-Status "Domain: $($Computer.Domain)" Yellow
-    Write-Status "Part of Domain: $($Computer.PartOfDomain)" Yellow
+    Write-Status "Computer Name: $($Computer.Name)" Green
+    Write-Status "Domain: $($Computer.Domain)" Green
+    Write-Status "Domain Joined: $($Computer.PartOfDomain)" Green
 
-    $LocalIP = Get-NetIPAddress -AddressFamily IPv4 `
-        -ErrorAction SilentlyContinue |
+    $LocalIP = @(
+        Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue |
         Where-Object {
             $_.IPAddress -notlike '127.*' -and
             $_.IPAddress -notlike '169.254.*'
         }
-
-    $LocalIP | Format-Table InterfaceAlias,IPAddress -AutoSize
-
-    if (-not $LocalIP) {
-        Write-Status 'No active IPv4 address detected.' Red
-    }
-
-    # ---------------------------------------------------------------
-    # 3. VERIFY SERVER IP
-    # ---------------------------------------------------------------
-
-    $HasTargetIP = $LocalIP | Where-Object {
-        $_.IPAddress -eq $ServerIP
-    }
-
-    if (-not $HasTargetIP) {
-        Write-Status "WARNING: This machine does not currently have IP $ServerIP" Yellow
-        Write-Status 'Continuing without changing network configuration.' Yellow
-    }
-
-    # ---------------------------------------------------------------
-    # 4. BACKUP CURRENT PRINTER CONFIGURATION
-    # ---------------------------------------------------------------
-
-    Write-Status 'Backing up printer configuration...' Cyan
-
-    $Printers = Get-Printer -ErrorAction Stop
-
-    $Printers | Select-Object `
-        Name,
-        ShareName,
-        Shared,
-        DriverName,
-        PortName,
-        Published,
-        PermissionSDDL |
-        Export-Csv -Path $PrinterBackup -NoTypeInformation -Encoding UTF8
-
-    Write-Status "Printer backup saved: $PrinterBackup" Green
-
-    # ---------------------------------------------------------------
-    # 5. BACKUP CURRENT SMB SHARES
-    # ---------------------------------------------------------------
-
-    Write-Status 'Backing up SMB shares...' Cyan
-
-    Get-SmbShare -ErrorAction SilentlyContinue |
-        Select-Object Name,Path,Description,ShareState,Special |
-        Export-Csv -Path $ShareBackup -NoTypeInformation -Encoding UTF8
-
-    # ---------------------------------------------------------------
-    # 6. BACKUP FIREWALL CONFIGURATION
-    # ---------------------------------------------------------------
-
-    Write-Status 'Backing up firewall configuration...' Cyan
-
-    & netsh.exe advfirewall export $FirewallBackup | Out-Null
-
-    # ---------------------------------------------------------------
-    # 7. REPAIR REQUIRED SERVICES
-    # ---------------------------------------------------------------
-
-    $Services = @(
-        'LanmanServer',
-        'Spooler'
     )
 
-    foreach ($ServiceName in $Services) {
+    Write-Status 'Current IP configuration:' Cyan
 
-        Invoke-SafeRepair -Name "Service: $ServiceName" -Action {
+    $LocalIP |
+        Select-Object InterfaceAlias,IPAddress,PrefixLength |
+        Format-Table -AutoSize
+
+    if (-not ($LocalIP | Where-Object {
+        $_.IPAddress -eq $ServerIP
+    })) {
+        Write-Status "WARNING: This machine does not have IP $ServerIP" Yellow
+        Write-Status 'No network address will be changed.' Yellow
+    }
+
+    # ---------------------------------------------------------------
+    # 4. BACKUP PRINTERS
+    # ---------------------------------------------------------------
+
+    Invoke-SafeCheck -Name 'Printer Backup' -Action {
+
+        $Printers = @(Get-Printer -ErrorAction Stop)
+
+        $Printers |
+            Select-Object Name,ShareName,Shared,DriverName,PortName,
+                Published,PermissionSDDL |
+            Export-Csv -Path $PrinterBackup `
+                -NoTypeInformation -Encoding UTF8
+
+        Write-Status "Printers backed up: $($Printers.Count)" Green
+    }
+
+    # ---------------------------------------------------------------
+    # 5. BACKUP SHARES
+    # ---------------------------------------------------------------
+
+    Invoke-SafeCheck -Name 'SMB Share Backup' -Action {
+
+        Get-SmbShare -ErrorAction Stop |
+            Select-Object Name,Path,Description,ShareState,Special |
+            Export-Csv -Path $ShareBackup `
+                -NoTypeInformation -Encoding UTF8
+
+        Write-Status 'SMB share backup completed.' Green
+    }
+
+    # ---------------------------------------------------------------
+    # 6. BACKUP FIREWALL
+    # ---------------------------------------------------------------
+
+    Invoke-SafeCheck -Name 'Firewall Backup' -Action {
+
+        & netsh.exe advfirewall export "$FirewallBackup" | Out-Null
+
+        if ($LASTEXITCODE -eq 0) {
+            Write-Status 'Firewall backup completed.' Green
+        }
+        else {
+            Write-Status 'Firewall export returned an error.' Yellow
+        }
+    }
+
+    # ---------------------------------------------------------------
+    # 7. PRINT SPOOLER AND SERVER SERVICES
+    # ---------------------------------------------------------------
+
+    foreach ($ServiceName in @('Spooler','LanmanServer')) {
+
+        Invoke-SafeCheck -Name "Service $ServiceName" -Action {
 
             $Service = Get-Service -Name $ServiceName -ErrorAction Stop
 
             if ($Service.StartType -ne 'Automatic') {
-                Set-Service -Name $ServiceName -StartupType Automatic
-                Write-Status "$ServiceName startup changed to Automatic." Green
+
+                Set-Service -Name $ServiceName `
+                    -StartupType Automatic -ErrorAction Stop
+
+                Write-Status "$ServiceName startup set to Automatic." Green
             }
 
             if ($Service.Status -ne 'Running') {
+
                 Start-Service -Name $ServiceName -ErrorAction Stop
-                Write-Status "$ServiceName started successfully." Green
+
+                Write-Status "$ServiceName started." Green
             }
             else {
-                Write-Status "$ServiceName is already running." Green
+                Write-Status "$ServiceName already running." Green
             }
         }
     }
 
     # ---------------------------------------------------------------
-    # 8. ENSURE SMB2/SMB3 SUPPORT
+    # 8. SMB2/SMB3 CONFIGURATION
     # ---------------------------------------------------------------
 
-    Invoke-SafeRepair -Name 'SMB2/SMB3 Server Configuration' -Action {
+    Invoke-SafeCheck -Name 'SMB Protocol Configuration' -Action {
 
-        $SMBConfig = Get-SmbServerConfiguration -ErrorAction Stop
+        $SMB = Get-SmbServerConfiguration -ErrorAction Stop
 
-        if (-not $SMBConfig.EnableSMB2Protocol) {
+        Write-Status "SMB1: $($SMB.EnableSMB1Protocol)" Yellow
+        Write-Status "SMB2/3: $($SMB.EnableSMB2Protocol)" Green
+
+        if (-not $SMB.EnableSMB2Protocol) {
 
             Set-SmbServerConfiguration `
                 -EnableSMB2Protocol $true `
                 -Force `
                 -ErrorAction Stop
 
-            Write-Status 'SMB2/SMB3 protocol enabled.' Green
-        }
-        else {
-            Write-Status 'SMB2/SMB3 is already enabled.' Green
+            Write-Status 'SMB2/3 enabled.' Green
         }
 
-        Write-Status "SMB1 enabled: $($SMBConfig.EnableSMB1Protocol)" Yellow
-        Write-Status 'SMB1 configuration was not changed.' Green
+        Write-Status 'SMB1 was not modified.' Green
     }
 
     # ---------------------------------------------------------------
-    # 9. ENABLE WINDOWS FILE AND PRINTER SHARING FIREWALL RULES
+    # 9. FIREWALL - ENABLE EXISTING SMB INBOUND RULES
     # ---------------------------------------------------------------
 
-    Invoke-SafeRepair -Name 'File and Printer Sharing Firewall' -Action {
+    Invoke-SafeCheck -Name 'SMB Firewall Rules' -Action {
 
-        $FirewallRules = Get-NetFirewallRule -PolicyStore PersistentStore `
-            -ErrorAction Stop
+        $Rules = @(
+            Get-NetFirewallRule -ErrorAction Stop |
+            Where-Object {
+                $_.Name -like 'FPS-SMB-In-TCP*' -and
+                $_.Direction -eq 'Inbound' -and
+                $_.Action -eq 'Allow'
+            }
+        )
 
-        $MatchingRules = $FirewallRules | Where-Object {
+        if ($Rules.Count -eq 0) {
 
-            $_.DisplayGroup -like '*File and Printer Sharing*' -or
-            $_.DisplayGroup -like '*File and Printer*' -or
-            $_.Name -in @(
-                'FPS-SMB-In-TCP',
-                'FPS-RPCSS-In-TCP'
-            )
+            Write-Status 'SMB inbound firewall rule not found.' Yellow
         }
 
-        if (-not $MatchingRules) {
-            Write-Status 'Standard firewall rules not found by name.' Yellow
-        }
+        foreach ($Rule in $Rules) {
 
-        $Changed = 0
+            if ($Rule.Enabled -ne 'True') {
 
-        foreach ($Rule in $MatchingRules) {
+                Enable-NetFirewallRule `
+                    -InputObject $Rule `
+                    -ErrorAction Stop
 
-            if ($Rule.Direction -eq 'Inbound' -and
-                $Rule.Action -eq 'Allow') {
-
-                if ($Rule.Enabled -ne 'True') {
-
-                    Set-NetFirewallRule `
-                        -Name $Rule.Name `
-                        -Enabled True `
-                        -Profile Domain `
-                        -ErrorAction Stop
-
-                    $Changed++
-                    Write-Status "Enabled firewall rule: $($Rule.Name)" Green
-                }
+                Write-Status "Enabled: $($Rule.Name)" Green
+            }
+            else {
+                Write-Status "Already enabled: $($Rule.Name)" Green
             }
         }
 
-        Write-Status "Firewall rules enabled/updated: $Changed" Green
+        Write-Status 'Existing firewall profile restrictions preserved.' Green
     }
 
     # ---------------------------------------------------------------
-    # 10. VERIFY DOMAIN MEMBERSHIP AND DOMAIN CONTROLLER
+    # 10. DOMAIN SECURE CHANNEL
     # ---------------------------------------------------------------
 
     if ($Computer.PartOfDomain) {
 
-        Invoke-SafeRepair -Name 'Domain Secure Channel Diagnostic' -Action {
+        Invoke-SafeCheck -Name 'Domain Secure Channel' -Action {
 
-            $DomainName = $Computer.Domain
+            Write-Status "Verifying domain: $($Computer.Domain)" Cyan
 
-            Write-Status "Checking domain: $DomainName" Cyan
+            $DomainResult = & nltest.exe "/sc_verify:$($Computer.Domain)" 2>&1
 
-            & nltest.exe "/sc_verify:$DomainName"
+            $DomainResult | ForEach-Object {
+                Write-Host $_
+            }
 
             if ($LASTEXITCODE -eq 0) {
                 Write-Status 'Domain secure channel is healthy.' Green
             }
             else {
-                Write-Status 'Domain secure channel check failed.' Red
-                Write-Status 'No domain trust changes were made.' Yellow
+                Write-Status 'Domain secure channel verification failed.' Red
+                Write-Status 'No domain trust changes were performed.' Yellow
             }
 
             Write-Status 'Domain controller discovery:' Cyan
 
-            & nltest.exe "/dsgetdc:$DomainName"
+            & nltest.exe "/dsgetdc:$($Computer.Domain)"
         }
     }
     else {
-        Write-Status 'This computer is not domain joined.' Red
+        Write-Status 'Computer is not joined to a domain.' Red
     }
 
     # ---------------------------------------------------------------
-    # 11. VERIFY NETWORK PORTS
+    # 11. LOCAL PORT CHECKS
     # ---------------------------------------------------------------
 
-    Write-Status 'Testing local network service ports...' Cyan
+    foreach ($Port in @(135,445)) {
 
-    foreach ($Port in @(445,135)) {
+        Invoke-SafeCheck -Name "Local TCP Port ${Port}" -Action {
 
-        $Result = Test-NetConnection `
-            -ComputerName '127.0.0.1' `
-            -Port $Port `
-            -WarningAction SilentlyContinue
+            $Result = Test-NetConnection `
+                -ComputerName '127.0.0.1' `
+                -Port $Port `
+                -WarningAction SilentlyContinue
 
-        if ($Result.TcpTestSucceeded) {
-            Write-Status "TCP Port $Port: OPEN" Green
-        }
-        else {
-            Write-Status "TCP Port $Port: NOT ACCESSIBLE" Red
+            if ($Result.TcpTestSucceeded) {
+                Write-Status "TCP Port ${Port}: OPEN" Green
+            }
+            else {
+                Write-Status "TCP Port ${Port}: NOT ACCESSIBLE" Red
+            }
         }
     }
 
     # ---------------------------------------------------------------
-    # 12. VERIFY PRINTER SHARING
+    # 12. TARGET SERVER PORT CHECKS
     # ---------------------------------------------------------------
 
-    Write-Status 'Inspecting shared printers...' Cyan
+    foreach ($Port in @(135,445)) {
 
-    $CurrentPrinters = Get-Printer -ErrorAction Stop
+        Invoke-SafeCheck -Name "Target Port ${Port}" -Action {
 
-    foreach ($Printer in $CurrentPrinters) {
+            $Result = Test-NetConnection `
+                -ComputerName $ServerIP `
+                -Port $Port `
+                -WarningAction SilentlyContinue
+
+            if ($Result.TcpTestSucceeded) {
+                Write-Status "SERVER ${ServerIP} PORT ${Port}: OPEN" Green
+            }
+            else {
+                Write-Status "SERVER ${ServerIP} PORT ${Port}: CLOSED" Red
+            }
+        }
+    }
+
+    # ---------------------------------------------------------------
+    # 13. SHARED PRINTER DIAGNOSTICS
+    # ---------------------------------------------------------------
+
+    Invoke-SafeCheck -Name 'Shared Printer Inspection' -Action {
+
+        $Printers = @(Get-Printer -ErrorAction Stop)
 
         Write-Host ''
-        Write-Status "Printer: $($Printer.Name)" Yellow
-        Write-Status "Shared: $($Printer.Shared)" White
-        Write-Status "Share Name: $($Printer.ShareName)" White
-        Write-Status "Driver: $($Printer.DriverName)" White
-        Write-Status "Port: $($Printer.PortName)" White
+        Write-Host '========== INSTALLED PRINTERS ==========' -ForegroundColor Cyan
 
-        if ($Printer.Shared -and $Printer.ShareName) {
+        foreach ($Printer in $Printers) {
 
-            Write-Status "UNC: \\$($Computer.Name)\$($Printer.ShareName)" Green
-        }
-        elseif (-not $Printer.Shared) {
+            Write-Host ''
+            Write-Status "Name: $($Printer.Name)" Yellow
+            Write-Status "Shared: $($Printer.Shared)" White
+            Write-Status "Share: $($Printer.ShareName)" White
+            Write-Status "Driver: $($Printer.DriverName)" White
+            Write-Status "Port: $($Printer.PortName)" White
 
-            Write-Status 'This printer is not currently shared.' Yellow
-            Write-Status 'No existing printer settings were changed.' Yellow
-        }
+            if ($Printer.Shared -and $Printer.ShareName) {
 
-        if ($Printer.PermissionSDDL) {
+                Write-Status `
+                    "UNC: \\$($Computer.Name)\$($Printer.ShareName)" Green
+            }
 
-            Write-Status 'Printer permission descriptor available.' Green
-        }
-        else {
-            Write-Status 'Printer permissions could not be inspected.' Yellow
+            if ($Printer.PermissionSDDL) {
+
+                Write-Status 'Printer security descriptor available.' Green
+
+                $AclFile = Join-Path $SessionDir (
+                    'ACL_' + [guid]::NewGuid().ToString() + '.txt'
+                )
+
+                $Printer.PermissionSDDL |
+                    Out-File -FilePath $AclFile -Encoding UTF8
+            }
+            else {
+                Write-Status 'Printer security descriptor unavailable.' Yellow
+            }
         }
     }
 
     # ---------------------------------------------------------------
-    # 13. VERIFY SMB SHARE CONFIGURATION
+    # 14. SMB SHARE INSPECTION
     # ---------------------------------------------------------------
 
-    Write-Status 'Inspecting current SMB shares...' Cyan
+    Invoke-SafeCheck -Name 'SMB Share Inspection' -Action {
 
-    Get-SmbShare -ErrorAction SilentlyContinue |
-        Format-Table Name,Path,Description,ShareState -AutoSize
-
-    # ---------------------------------------------------------------
-    # 14. TEST TARGET ADDRESS
-    # ---------------------------------------------------------------
-
-    Write-Status "Testing target address $ServerIP..." Cyan
-
-    Test-Connection -ComputerName $ServerIP -Count 2 `
-        -ErrorAction SilentlyContinue
+        Get-SmbShare -ErrorAction Stop |
+            Format-Table Name,Path,Description,ShareState -AutoSize
+    }
 
     # ---------------------------------------------------------------
-    # 15. CHECK PRINT SERVICE EVENT LOGS
+    # 15. PRINT SERVICE EVENT LOGS
     # ---------------------------------------------------------------
 
-    Write-Status 'Checking recent PrintService events...' Cyan
-
-    $EventLogs = @(
+    foreach ($EventLog in @(
         'Microsoft-Windows-PrintService/Admin',
         'Microsoft-Windows-PrintService/Operational'
-    )
+    )) {
 
-    foreach ($EventLog in $EventLogs) {
-
-        try {
+        Invoke-SafeCheck -Name "Event Log: $EventLog" -Action {
 
             $LogInfo = Get-WinEvent -ListLog $EventLog -ErrorAction Stop
 
             if ($LogInfo.IsEnabled) {
 
-                Get-WinEvent -FilterHashtable @{
-                    LogName = $EventLog
-                    StartTime = (Get-Date).AddDays(-2)
-                } -MaxEvents 20 -ErrorAction SilentlyContinue |
-                    Select-Object TimeCreated,Id,LevelDisplayName,Message |
-                    Format-List
+                $Events = @(
+                    Get-WinEvent -FilterHashtable @{
+                        LogName = $EventLog
+                        StartTime = (Get-Date).AddDays(-2)
+                    } -MaxEvents 30 -ErrorAction SilentlyContinue
+                )
+
+                if ($Events.Count -gt 0) {
+
+                    $EventFile = Join-Path $SessionDir (
+                        ($EventLog -replace '[\\/:*?"<>|]','_') + '.txt'
+                    )
+
+                    $Events |
+                        Select-Object TimeCreated,Id,LevelDisplayName,Message |
+                        Format-List |
+                        Out-File -FilePath $EventFile -Encoding UTF8
+
+                    Write-Status "Events saved: $EventFile" Green
+                }
             }
-        }
-        catch {
-            Write-Status "Event log unavailable: $EventLog" Yellow
+            else {
+                Write-Status 'Event log is disabled; it was not enabled.' Yellow
+            }
         }
     }
 
     # ---------------------------------------------------------------
-    # 16. FINAL REPORT
+    # 16. FINAL DIAGNOSTICS
     # ---------------------------------------------------------------
 
     Write-Host ''
-    Write-Host '============================================================' -ForegroundColor Cyan
-    Write-Host '       PROFESSOR PRINT SERVER REPAIR COMPLETED' -ForegroundColor Green
-    Write-Host '============================================================' -ForegroundColor Cyan
+    Write-Host '============================================' -ForegroundColor Cyan
+    Write-Host '             FINAL REPORT' -ForegroundColor Cyan
+    Write-Host '============================================' -ForegroundColor Cyan
 
-    Write-Status "Server: $($Computer.Name)" Green
+    Write-Status "Computer: $($Computer.Name)" Green
     Write-Status "Domain: $($Computer.Domain)" Green
     Write-Status "Target IP: $ServerIP" Green
-    Write-Status "Printers detected: $($CurrentPrinters.Count)" Green
-    Write-Status "Backup directory: $SessionDir" Green
-    Write-Status "Log file: $LogFile" Green
+    Write-Status "Errors recorded: $RepairErrors" Yellow
+
+    Write-Status "Backup folder: $SessionDir" Green
+    Write-Status "Log: $LogFile" Green
 
     Write-Host ''
-    Write-Status 'Existing printer connections were not deleted.' Green
-    Write-Status 'No passwords or authentication policies were modified.' Green
+    Write-Status 'No existing printer connections were removed.' Green
+    Write-Status 'No printer shares were deleted.' Green
+    Write-Status 'No passwords were changed.' Green
+    Write-Status 'No printer ACLs were overwritten.' Green
+    Write-Status 'No domain trust settings were modified.' Green
     Write-Status 'No SMB1 or Guest access was enabled.' Green
 
     Write-Host ''
-    Write-Host 'NEXT STEP: Test printer access from the client PC.' -ForegroundColor Yellow
+    Write-Host 'DIAGNOSTICS COMPLETED.' -ForegroundColor Green
 
 }
 catch {
 
-    Write-Status "CRITICAL ERROR: $($_.Exception.Message)" Red
-    Write-Status 'Review the transcript for details.' Red
+    $RepairErrors++
+
+    Write-Status 'CRITICAL SCRIPT ERROR:' Red
+    Write-Status $_.Exception.Message Red
+
+    Write-Status "Line: $($_.InvocationInfo.ScriptLineNumber)" Red
 }
 finally {
 
-    Stop-Transcript -ErrorAction SilentlyContinue
+    if ($TranscriptStarted) {
+
+        Stop-Transcript -ErrorAction SilentlyContinue
+    }
 
     Write-Host ''
+    Write-Host '============================================' -ForegroundColor Cyan
+    Write-Host ' SCRIPT EXECUTION FINISHED' -ForegroundColor Green
+    Write-Host '============================================' -ForegroundColor Cyan
+
     Write-Host "Report location: $SessionDir" -ForegroundColor Cyan
 }
