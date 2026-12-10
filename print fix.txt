@@ -1,1 +1,1 @@
-\\ASNAD4.samen.local\SHARP ASNAD4
+cmdkey /add:ASNAD4.samen.local /user:SAMEN\asnad4
