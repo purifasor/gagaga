@@ -1,202 +1,422 @@
-#Requires -Version 5.1
-$ErrorActionPreference = "SilentlyContinue"
 
-$PrinterName = "HP LaserJet P2014"
-$LogPath     = "$env:USERPROFILE\Desktop\HP_Printer_AutoFix.log"
+# =====================================================================
+# PROFESSOR - SAFE WINDOWS PRINT SERVER REPAIR
+# Target Server: 192.168.0.245
+# Windows PowerShell 5.1+
+# Run as Administrator
+#
+# SAFE MODE:
+# - Does NOT remove existing printer connections
+# - Does NOT delete printer shares
+# - Does NOT reset passwords
+# - Does NOT disable SMB security
+# - Does NOT enable SMB1 or Guest access
+# - Does NOT overwrite existing printer permissions
+# - Does NOT restart a running Print Spooler
+# =====================================================================
 
-function Write-Log {
-    param([string]$Message, [string]$Color = "Cyan")
-    $Line = "[$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')] $Message"
-    Write-Host $Line -ForegroundColor $Color
-    Add-Content -Path $LogPath -Value $Line -ErrorAction SilentlyContinue
+$ErrorActionPreference = 'Continue'
+$ServerIP = '192.168.0.245'
+$TimeStamp = Get-Date -Format 'yyyyMMdd_HHmmss'
+$BackupRoot = Join-Path $env:ProgramData "Professor_PrintServer_Repair"
+$SessionDir = Join-Path $BackupRoot $TimeStamp
+
+New-Item -ItemType Directory -Path $SessionDir -Force | Out-Null
+
+$LogFile = Join-Path $SessionDir 'Repair.log'
+$PrinterBackup = Join-Path $SessionDir 'Printers_Backup.csv'
+$FirewallBackup = Join-Path $SessionDir 'Firewall_Backup.wfw'
+$ShareBackup = Join-Path $SessionDir 'Shares_Backup.csv'
+
+Start-Transcript -Path $LogFile -Force
+
+function Write-Status {
+    param(
+        [string]$Message,
+        [string]$Color = 'White'
+    )
+    Write-Host "[$(Get-Date -Format 'HH:mm:ss')] $Message" -ForegroundColor $Color
 }
 
-function Test-Admin {
+function Invoke-SafeRepair {
+    param(
+        [string]$Name,
+        [scriptblock]$Action
+    )
+
+    try {
+        Write-Status "CHECK: $Name" Cyan
+        & $Action
+    }
+    catch {
+        Write-Status "FAILED: $Name - $($_.Exception.Message)" Red
+    }
+}
+
+try {
+    # ---------------------------------------------------------------
+    # 1. ADMINISTRATOR CHECK
+    # ---------------------------------------------------------------
+
     $Identity = [Security.Principal.WindowsIdentity]::GetCurrent()
     $Principal = New-Object Security.Principal.WindowsPrincipal($Identity)
-    return $Principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
-}
 
-Clear-Host
-Write-Host "============================================" -ForegroundColor Cyan
-Write-Host "   HP LASERJET P2014 FULLY AUTOMATIC FIX   " -ForegroundColor Cyan
-Write-Host "============================================" -ForegroundColor Cyan
-
-if (-not (Test-Admin)) {
-    Write-Host "Restarting with Administrator privileges..." -ForegroundColor Yellow
-    $Arguments = "-NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`""
-    Start-Process powershell.exe -Verb RunAs -ArgumentList $Arguments
-    exit
-}
-
-"HP LASERJET P2014 AUTOMATIC REPAIR LOG" | Set-Content $LogPath
-Write-Log "Starting fully automatic printer repair."
-
-# 1. پاکسازی کامل صف چاپ و توقف سرویس اسپولر
-Write-Log "Stopping Print Spooler and clearing spool files..."
-Stop-Service -Name Spooler -Force -ErrorAction SilentlyContinue
-Start-Sleep -Seconds 2
-$SpoolFolder = "$env:SystemRoot\System32\spool\PRINTERS"
-if (Test-Path $SpoolFolder) {
-    Remove-Item -Path "$SpoolFolder\*" -Force -ErrorAction SilentlyContinue
-}
-Start-Service -Name Spooler -ErrorAction SilentlyContinue
-Start-Sleep -Seconds 2
-
-# 2. حذف پرینترهای خراب یا تکراری موجود (فقط در صورت وجود)
-Write-Log "Checking for existing broken or duplicate printer entries..."
-$ExistingPrinters = Get-Printer | Where-Object { $_.Name -like "*HP*LaserJet*P2014*" }
-if ($ExistingPrinters) {
-    foreach ($p in $ExistingPrinters) {
-        Write-Log "Removing existing printer entry: $($p.Name)" -Color "Yellow"
-        Remove-Printer -Name $p.Name -ErrorAction SilentlyContinue
+    if (-not $Principal.IsInRole(
+        [Security.Principal.WindowsBuiltInRole]::Administrator
+    )) {
+        throw 'PowerShell must run as Administrator.'
     }
-    Start-Sleep -Seconds 2
-} else {
-    Write-Log "No existing printer entries found."
-}
 
-# 3. بررسی و نصب درایور کلاس HP P2014 (بدون نیاز به فایل INF دستی)
-Write-Log "Checking for HP LaserJet P2014 driver..."
-$InstalledDriver = Get-PrinterDriver | Where-Object { $_.Name -like "*HP LaserJet P2014*" } | Select-Object -First 1
+    Write-Status 'Administrator privileges confirmed.' Green
 
-if (-not $InstalledDriver) {
-    Write-Log "Driver not found. Searching Windows Update for Class Driver..." -Color "Yellow"
-    try {
-        $UpdateSession = New-Object -ComObject Microsoft.Update.Session
-        $UpdateSearcher = $UpdateSession.CreateUpdateSearcher()
-        $SearchResult = $UpdateSearcher.Search("IsInstalled=0 and Type='Driver' and DeviceName='HP LaserJet P2014'")
-        
-        if ($SearchResult.Updates.Count -gt 0) {
-            $UpdatesToInstall = New-Object -ComObject Microsoft.Update.UpdateColl
-            foreach ($Update in $SearchResult.Updates) {
-                $UpdatesToInstall.Add($Update) | Out-Null
-            }
-            $Downloader = $UpdateSession.CreateUpdateDownloader()
-            $Downloader.Updates = $UpdatesToInstall
-            $null = $Downloader.Download()
-            $Installer = $UpdateSession.CreateUpdateInstaller()
-            $Installer.Updates = $UpdatesToInstall
-            $null = $Installer.Install()
-            Write-Log "Driver installed via Windows Update." -Color "Green"
-        } else {
-            Write-Log "No driver found via Windows Update. Trying driver store..." -Color "Yellow"
-            # تلاش برای نصب از Driver Store با نام استاندارد
-            $null = pnputil /add-driver "$env:SystemRoot\INF\prnhp00*.inf" /install 2>&1
-            Start-Sleep -Seconds 3
+    # ---------------------------------------------------------------
+    # 2. SYSTEM INFORMATION
+    # ---------------------------------------------------------------
+
+    $Computer = Get-CimInstance Win32_ComputerSystem
+
+    Write-Status "Computer: $($Computer.Name)" Yellow
+    Write-Status "Domain: $($Computer.Domain)" Yellow
+    Write-Status "Part of Domain: $($Computer.PartOfDomain)" Yellow
+
+    $LocalIP = Get-NetIPAddress -AddressFamily IPv4 `
+        -ErrorAction SilentlyContinue |
+        Where-Object {
+            $_.IPAddress -notlike '127.*' -and
+            $_.IPAddress -notlike '169.254.*'
         }
-    } catch {
-        Write-Log "Windows Update driver search failed: $_" -Color "Red"
+
+    $LocalIP | Format-Table InterfaceAlias,IPAddress -AutoSize
+
+    if (-not $LocalIP) {
+        Write-Status 'No active IPv4 address detected.' Red
     }
-    Start-Sleep -Seconds 5
-    $InstalledDriver = Get-PrinterDriver | Where-Object { $_.Name -like "*HP LaserJet P2014*" } | Select-Object -First 1
-}
 
-if (-not $InstalledDriver) {
-    Write-Log "ERROR: HP LaserJet P2014 driver could not be installed automatically." -Color "Red"
-    Write-Log "Please ensure the printer is connected and powered on, then re-run the script." -Color "Red"
-    Read-Host "Press Enter to exit"
-    exit
-}
+    # ---------------------------------------------------------------
+    # 3. VERIFY SERVER IP
+    # ---------------------------------------------------------------
 
-$DriverName = $InstalledDriver.Name
-Write-Log "Driver is ready: $DriverName" -Color "Green"
-
-# 4. تشخیص خودکار پورت USB واقعی (بدون ساخت پورت مجازی یا اجباری)
-Write-Log "Detecting actual USB port for the printer..."
-
-# روش اول: بررسی PnP Device برای پیدا کردن پورت فعلی پرینتر
-$PnpPrinter = Get-PnpDevice -Class Printer -ErrorAction SilentlyContinue | Where-Object { $_.FriendlyName -like "*P2014*" } | Select-Object -First 1
-$DetectedPort = $null
-
-if ($PnpPrinter) {
-    # تلاش برای استخراج پورت از طریق WMI
-    $WmiPrinter = Get-CimInstance Win32_Printer -Filter "Name='$($PnpPrinter.FriendlyName)'" -ErrorAction SilentlyContinue
-    if ($WmiPrinter -and $WmiPrinter.PortName) {
-        $DetectedPort = $WmiPrinter.PortName
-        Write-Log "Detected port from PnP/WMI: $DetectedPort" -Color "Green"
+    $HasTargetIP = $LocalIP | Where-Object {
+        $_.IPAddress -eq $ServerIP
     }
-}
 
-# روش دوم: اگر پورت پیدا نشد، اولین پورت USB موجود را انتخاب کن (نه ساخت پورت جدید)
-if (-not $DetectedPort) {
-    $UsbPorts = Get-PrinterPort | Where-Object { $_.PrinterPortType -eq 'USB' }
-    if ($UsbPorts) {
-        $DetectedPort = $UsbPorts[0].Name
-        Write-Log "Using existing USB port: $DetectedPort" -Color "Yellow"
+    if (-not $HasTargetIP) {
+        Write-Status "WARNING: This machine does not currently have IP $ServerIP" Yellow
+        Write-Status 'Continuing without changing network configuration.' Yellow
     }
-}
 
-if (-not $DetectedPort) {
-    Write-Log "ERROR: No USB port detected. Please connect the printer via USB and power it on." -Color "Red"
-    Read-Host "Press Enter to exit"
-    exit
-}
+    # ---------------------------------------------------------------
+    # 4. BACKUP CURRENT PRINTER CONFIGURATION
+    # ---------------------------------------------------------------
 
-# 5. ایجاد پرینتر فقط در صورت عدم وجود (بدون ساخت اجباری)
-$PrinterExists = Get-Printer -Name $PrinterName -ErrorAction SilentlyContinue
-if ($PrinterExists) {
-    Write-Log "Printer '$PrinterName' already exists. Updating port to detected port if needed..." -Color "Yellow"
-    if ($PrinterExists.PortName -ne $DetectedPort) {
-        Set-Printer -Name $PrinterName -PortName $DetectedPort -ErrorAction SilentlyContinue
-        Write-Log "Printer port updated to $DetectedPort"
+    Write-Status 'Backing up printer configuration...' Cyan
+
+    $Printers = Get-Printer -ErrorAction Stop
+
+    $Printers | Select-Object `
+        Name,
+        ShareName,
+        Shared,
+        DriverName,
+        PortName,
+        Published,
+        PermissionSDDL |
+        Export-Csv -Path $PrinterBackup -NoTypeInformation -Encoding UTF8
+
+    Write-Status "Printer backup saved: $PrinterBackup" Green
+
+    # ---------------------------------------------------------------
+    # 5. BACKUP CURRENT SMB SHARES
+    # ---------------------------------------------------------------
+
+    Write-Status 'Backing up SMB shares...' Cyan
+
+    Get-SmbShare -ErrorAction SilentlyContinue |
+        Select-Object Name,Path,Description,ShareState,Special |
+        Export-Csv -Path $ShareBackup -NoTypeInformation -Encoding UTF8
+
+    # ---------------------------------------------------------------
+    # 6. BACKUP FIREWALL CONFIGURATION
+    # ---------------------------------------------------------------
+
+    Write-Status 'Backing up firewall configuration...' Cyan
+
+    & netsh.exe advfirewall export $FirewallBackup | Out-Null
+
+    # ---------------------------------------------------------------
+    # 7. REPAIR REQUIRED SERVICES
+    # ---------------------------------------------------------------
+
+    $Services = @(
+        'LanmanServer',
+        'Spooler'
+    )
+
+    foreach ($ServiceName in $Services) {
+
+        Invoke-SafeRepair -Name "Service: $ServiceName" -Action {
+
+            $Service = Get-Service -Name $ServiceName -ErrorAction Stop
+
+            if ($Service.StartType -ne 'Automatic') {
+                Set-Service -Name $ServiceName -StartupType Automatic
+                Write-Status "$ServiceName startup changed to Automatic." Green
+            }
+
+            if ($Service.Status -ne 'Running') {
+                Start-Service -Name $ServiceName -ErrorAction Stop
+                Write-Status "$ServiceName started successfully." Green
+            }
+            else {
+                Write-Status "$ServiceName is already running." Green
+            }
+        }
     }
-} else {
-    Write-Log "Creating printer '$PrinterName' on port '$DetectedPort' with driver '$DriverName'..."
-    try {
-        Add-Printer -Name $PrinterName -DriverName $DriverName -PortName $DetectedPort -ErrorAction Stop
-        Write-Log "Printer created successfully." -Color "Green"
-    } catch {
-        Write-Log "Failed to create printer: $_" -Color "Red"
-        Read-Host "Press Enter to exit"
-        exit
+
+    # ---------------------------------------------------------------
+    # 8. ENSURE SMB2/SMB3 SUPPORT
+    # ---------------------------------------------------------------
+
+    Invoke-SafeRepair -Name 'SMB2/SMB3 Server Configuration' -Action {
+
+        $SMBConfig = Get-SmbServerConfiguration -ErrorAction Stop
+
+        if (-not $SMBConfig.EnableSMB2Protocol) {
+
+            Set-SmbServerConfiguration `
+                -EnableSMB2Protocol $true `
+                -Force `
+                -ErrorAction Stop
+
+            Write-Status 'SMB2/SMB3 protocol enabled.' Green
+        }
+        else {
+            Write-Status 'SMB2/SMB3 is already enabled.' Green
+        }
+
+        Write-Status "SMB1 enabled: $($SMBConfig.EnableSMB1Protocol)" Yellow
+        Write-Status 'SMB1 configuration was not changed.' Green
     }
-}
 
-# 6. اطمینان از آنلاین بودن و پاکسازی وضعیت آفلاین
-Write-Log "Ensuring printer is online..."
-$WmiPrinter = Get-CimInstance Win32_Printer -Filter "Name='$PrinterName'" -ErrorAction SilentlyContinue
-if ($WmiPrinter) {
-    if ($WmiPrinter.Paused) {
-        Invoke-CimMethod -InputObject $WmiPrinter -MethodName Resume | Out-Null
+    # ---------------------------------------------------------------
+    # 9. ENABLE WINDOWS FILE AND PRINTER SHARING FIREWALL RULES
+    # ---------------------------------------------------------------
+
+    Invoke-SafeRepair -Name 'File and Printer Sharing Firewall' -Action {
+
+        $FirewallRules = Get-NetFirewallRule -PolicyStore PersistentStore `
+            -ErrorAction Stop
+
+        $MatchingRules = $FirewallRules | Where-Object {
+
+            $_.DisplayGroup -like '*File and Printer Sharing*' -or
+            $_.DisplayGroup -like '*File and Printer*' -or
+            $_.Name -in @(
+                'FPS-SMB-In-TCP',
+                'FPS-RPCSS-In-TCP'
+            )
+        }
+
+        if (-not $MatchingRules) {
+            Write-Status 'Standard firewall rules not found by name.' Yellow
+        }
+
+        $Changed = 0
+
+        foreach ($Rule in $MatchingRules) {
+
+            if ($Rule.Direction -eq 'Inbound' -and
+                $Rule.Action -eq 'Allow') {
+
+                if ($Rule.Enabled -ne 'True') {
+
+                    Set-NetFirewallRule `
+                        -Name $Rule.Name `
+                        -Enabled True `
+                        -Profile Domain `
+                        -ErrorAction Stop
+
+                    $Changed++
+                    Write-Status "Enabled firewall rule: $($Rule.Name)" Green
+                }
+            }
+        }
+
+        Write-Status "Firewall rules enabled/updated: $Changed" Green
     }
-    Set-CimInstance -InputObject $WmiPrinter -Property @{ WorkOffline = $false } -ErrorAction SilentlyContinue
-    Write-Log "Offline and paused flags cleared."
+
+    # ---------------------------------------------------------------
+    # 10. VERIFY DOMAIN MEMBERSHIP AND DOMAIN CONTROLLER
+    # ---------------------------------------------------------------
+
+    if ($Computer.PartOfDomain) {
+
+        Invoke-SafeRepair -Name 'Domain Secure Channel Diagnostic' -Action {
+
+            $DomainName = $Computer.Domain
+
+            Write-Status "Checking domain: $DomainName" Cyan
+
+            & nltest.exe "/sc_verify:$DomainName"
+
+            if ($LASTEXITCODE -eq 0) {
+                Write-Status 'Domain secure channel is healthy.' Green
+            }
+            else {
+                Write-Status 'Domain secure channel check failed.' Red
+                Write-Status 'No domain trust changes were made.' Yellow
+            }
+
+            Write-Status 'Domain controller discovery:' Cyan
+
+            & nltest.exe "/dsgetdc:$DomainName"
+        }
+    }
+    else {
+        Write-Status 'This computer is not domain joined.' Red
+    }
+
+    # ---------------------------------------------------------------
+    # 11. VERIFY NETWORK PORTS
+    # ---------------------------------------------------------------
+
+    Write-Status 'Testing local network service ports...' Cyan
+
+    foreach ($Port in @(445,135)) {
+
+        $Result = Test-NetConnection `
+            -ComputerName '127.0.0.1' `
+            -Port $Port `
+            -WarningAction SilentlyContinue
+
+        if ($Result.TcpTestSucceeded) {
+            Write-Status "TCP Port $Port: OPEN" Green
+        }
+        else {
+            Write-Status "TCP Port $Port: NOT ACCESSIBLE" Red
+        }
+    }
+
+    # ---------------------------------------------------------------
+    # 12. VERIFY PRINTER SHARING
+    # ---------------------------------------------------------------
+
+    Write-Status 'Inspecting shared printers...' Cyan
+
+    $CurrentPrinters = Get-Printer -ErrorAction Stop
+
+    foreach ($Printer in $CurrentPrinters) {
+
+        Write-Host ''
+        Write-Status "Printer: $($Printer.Name)" Yellow
+        Write-Status "Shared: $($Printer.Shared)" White
+        Write-Status "Share Name: $($Printer.ShareName)" White
+        Write-Status "Driver: $($Printer.DriverName)" White
+        Write-Status "Port: $($Printer.PortName)" White
+
+        if ($Printer.Shared -and $Printer.ShareName) {
+
+            Write-Status "UNC: \\$($Computer.Name)\$($Printer.ShareName)" Green
+        }
+        elseif (-not $Printer.Shared) {
+
+            Write-Status 'This printer is not currently shared.' Yellow
+            Write-Status 'No existing printer settings were changed.' Yellow
+        }
+
+        if ($Printer.PermissionSDDL) {
+
+            Write-Status 'Printer permission descriptor available.' Green
+        }
+        else {
+            Write-Status 'Printer permissions could not be inspected.' Yellow
+        }
+    }
+
+    # ---------------------------------------------------------------
+    # 13. VERIFY SMB SHARE CONFIGURATION
+    # ---------------------------------------------------------------
+
+    Write-Status 'Inspecting current SMB shares...' Cyan
+
+    Get-SmbShare -ErrorAction SilentlyContinue |
+        Format-Table Name,Path,Description,ShareState -AutoSize
+
+    # ---------------------------------------------------------------
+    # 14. TEST TARGET ADDRESS
+    # ---------------------------------------------------------------
+
+    Write-Status "Testing target address $ServerIP..." Cyan
+
+    Test-Connection -ComputerName $ServerIP -Count 2 `
+        -ErrorAction SilentlyContinue
+
+    # ---------------------------------------------------------------
+    # 15. CHECK PRINT SERVICE EVENT LOGS
+    # ---------------------------------------------------------------
+
+    Write-Status 'Checking recent PrintService events...' Cyan
+
+    $EventLogs = @(
+        'Microsoft-Windows-PrintService/Admin',
+        'Microsoft-Windows-PrintService/Operational'
+    )
+
+    foreach ($EventLog in $EventLogs) {
+
+        try {
+
+            $LogInfo = Get-WinEvent -ListLog $EventLog -ErrorAction Stop
+
+            if ($LogInfo.IsEnabled) {
+
+                Get-WinEvent -FilterHashtable @{
+                    LogName = $EventLog
+                    StartTime = (Get-Date).AddDays(-2)
+                } -MaxEvents 20 -ErrorAction SilentlyContinue |
+                    Select-Object TimeCreated,Id,LevelDisplayName,Message |
+                    Format-List
+            }
+        }
+        catch {
+            Write-Status "Event log unavailable: $EventLog" Yellow
+        }
+    }
+
+    # ---------------------------------------------------------------
+    # 16. FINAL REPORT
+    # ---------------------------------------------------------------
+
+    Write-Host ''
+    Write-Host '============================================================' -ForegroundColor Cyan
+    Write-Host '       PROFESSOR PRINT SERVER REPAIR COMPLETED' -ForegroundColor Green
+    Write-Host '============================================================' -ForegroundColor Cyan
+
+    Write-Status "Server: $($Computer.Name)" Green
+    Write-Status "Domain: $($Computer.Domain)" Green
+    Write-Status "Target IP: $ServerIP" Green
+    Write-Status "Printers detected: $($CurrentPrinters.Count)" Green
+    Write-Status "Backup directory: $SessionDir" Green
+    Write-Status "Log file: $LogFile" Green
+
+    Write-Host ''
+    Write-Status 'Existing printer connections were not deleted.' Green
+    Write-Status 'No passwords or authentication policies were modified.' Green
+    Write-Status 'No SMB1 or Guest access was enabled.' Green
+
+    Write-Host ''
+    Write-Host 'NEXT STEP: Test printer access from the client PC.' -ForegroundColor Yellow
+
 }
+catch {
 
-# 7. ریستارت نهایی اسپولر
-Write-Log "Restarting Print Spooler for final apply..."
-Restart-Service -Name Spooler -Force -ErrorAction SilentlyContinue
-Start-Sleep -Seconds 5
-
-# 8. گزارش نهایی
-$FinalPrinter = Get-Printer -Name $PrinterName -ErrorAction SilentlyContinue
-$FinalWmi     = Get-CimInstance Win32_Printer -Filter "Name='$PrinterName'" -ErrorAction SilentlyContinue
-
-Write-Host "`n============================================" -ForegroundColor Green
-Write-Host "             FINAL DIAGNOSTICS" -ForegroundColor Green
-Write-Host "============================================" -ForegroundColor Green
-if ($FinalPrinter) {
-    Write-Host "Printer Name  : $($FinalPrinter.Name)"
-    Write-Host "Port          : $($FinalPrinter.PortName)"
-    Write-Host "Driver        : $($FinalPrinter.DriverName)"
-    Write-Host "Status        : $($FinalPrinter.PrinterStatus)"
-    Write-Host "Work Offline  : $($FinalWmi.WorkOffline)"
-    Write-Host "Paused        : $($FinalWmi.Paused)"
-} else {
-    Write-Host "Printer could not be verified." -ForegroundColor Red
+    Write-Status "CRITICAL ERROR: $($_.Exception.Message)" Red
+    Write-Status 'Review the transcript for details.' Red
 }
-Write-Host "============================================" -ForegroundColor Green
+finally {
 
-# 9. ارسال صفحه تست
-Write-Host "`nSending test page..." -ForegroundColor Yellow
-try {
-    $null = Start-Process -FilePath "rundll32.exe" -ArgumentList "printui.dll,PrintUIEntry /k /n `"$PrinterName`"" -Wait -PassThru
-    Write-Log "Test page command sent."
-} catch {
-    Write-Log "Test page submission failed: $_" -Color "Red"
+    Stop-Transcript -ErrorAction SilentlyContinue
+
+    Write-Host ''
+    Write-Host "Report location: $SessionDir" -ForegroundColor Cyan
 }
-
-Write-Log "Automatic repair process completed successfully."
-Write-Host "`nLog file: $LogPath" -ForegroundColor Cyan
-Read-Host "`nPress Enter to exit"
