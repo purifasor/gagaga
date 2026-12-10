@@ -1,1 +1,3 @@
 cmdkey /add:ASNAD4.samen.local /user:SAMEN\asnad4
+
+\\ASNAD4.samen.local
